@@ -30,8 +30,9 @@
 
   ; node pages per client per wake: more than this can run past one evaluation's step
   ; limit; the catchup timer sends the rest 50 ms later
-  (define PAGES 3)
+  (define PAGES 1)
   (define MAX-STREAMS 16)
+  (define GAP 60)
   (define b-nl (string-ref "\n" 0))
   (define b-cr (string-ref "\r" 0))
   (define b-space (string-ref " " 0))
@@ -117,7 +118,7 @@
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                 "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n: hello\n\n"))
               (fs-write (path cid) (string-append "at " from))
-              (set-interval "catchup" 20)
+              (set-interval "catchup" GAP)
               "streaming"))))))))))
 
   ; ── streaming ─────────────────────────────────────────────────────────
@@ -140,17 +141,20 @@
           (let (out2 (string-append out "data: " (substring text i end) "\n"))
             (if (< j 0) out2 (data-lines text (+ j 1) out2))))))))
 
-  ; the records of a pull payload p from i -> SSE text
-  (define records (lambda (p i out)
-    (if (>= i (string-len p)) out
-      (let (j (string-index p b-nl i))
-        (if (< j 0) out
-          (let (w (split-from (substring p i j) b-space 0 (list)))
-            (if (< (length w) 4) out
-              (let (end (+ (+ j 1) (digits-from (list-get w 3) 0 0)))
-                (if (< (string-len p) end) out
-                  (records p end (string-append out (sse-event w (substring p (+ j 1) end)))))))))))))
-
+  ; the records of a pull payload p from i, as SSE text handed to f in pieces of about PIECE
+  ; bytes -> the bytes handed over. A page of a big field is a megabyte or more: appending each
+  ; event to one string copied it again every time (quadratic), and one tick held the viewer for
+  ; seconds, so every request waited (server3, 12-05). Pieces keep each append small.
+  (define PIECE 16384)
+  (define records-to (lambda (p i buf f n)
+    (let (j (if (>= i (string-len p)) -1 (string-index p b-nl i)))
+      (if (< j 0) (begin (if (< 0 (string-len buf)) (f buf) 0) (+ n (string-len buf)))
+        (let (w (split-from (substring p i j) b-space 0 (list)))
+          (let (end (if (< (length w) 4) -1 (+ (+ j 1) (digits-from (list-get w 3) 0 0))))
+            (if (or (< end 0) (< (string-len p) end)) (begin (if (< 0 (string-len buf)) (f buf) 0) (+ n (string-len buf)))
+              (let (b2 (string-append buf (sse-event w (substring p (+ j 1) end))))
+                (if (< PIECE (string-len b2)) (begin (f b2) (records-to p end "" f (+ n (string-len b2))))
+                  (records-to p end b2 f n))))))))))
   ; Every send to a page goes through page-send; one that fails is logged to DROPS-FILE as
   ; "<unix s> <cid> <bytes> <what>: <error>" and the page is forgotten -> 1 sent, 0 dropped
   (define DROPS-FILE "viewer/state/drops")
@@ -177,12 +181,13 @@
               (let (cursor (list-get head 0))
                 (if (or (string=? cursor "-") (string=? cursor after))
                   (begin (page-send cid (string-append "event: at\ndata: " (if (string=? after "") "-" after) " 0\n\n") "stream") "done")
-                  (if (= (page-send cid (string-append (records p (+ j 1) "") "event: at\nid: " cursor "\ndata: " cursor " " (list-get head 1) "\n\n") "stream") 0) "dropped"
+                  (if (= (begin (records-to p (+ j 1) "" (lambda (piece) (if (string=? (state cid) "") 0 (page-send cid piece "stream"))) 0)
+                             (if (string=? (state cid) "") 0 (page-send cid (string-append "event: at\nid: " cursor "\ndata: " cursor " " (list-get head 1) "\n\n") "stream"))) 0) "dropped"
                     (begin
                       (fs-write (path cid) (string-append "at " cursor))
                       (if (string=? (list-get head 1) "1")
                         (if (< 1 n) (pump cid node cursor (- n 1)) "more")
-                        "done"))))))))))))
+                        "sent"))))))))))))
 
   ; ── the snapshot ──────────────────────────────────────────────────────
   ; viewer-snap/<k> are chunks of SSE text, about CHUNK bytes each, oldest first;
@@ -215,24 +220,26 @@
               (let (cursor (list-get head 0))
                 (if (or (string=? cursor "-") (string=? cursor after)) "done"
                   (begin
-                    (snap-append (records p (+ j 1) "") cursor)
+                    (snap-append-page p (+ j 1) cursor)
                     (if (string=? (list-get head 1) "1")
                       (if (< 1 n) (grow node cursor (- n 1)) "more")
                       "done")))))))))))
-  (define snap-append (lambda (text at)
+  ; a page's events onto the newest chunk (a new one past CHUNK bytes) in pieces, then its cursor
+  ; and the state once: the events go in before the cursor moves, as snap-append's
+  (define snap-append-page (lambda (p i at)
     (let (st (snap-state))
       (let (k (if (< CHUNK (list-get st 1)) (+ (list-get st 0) 1) (list-get st 0)))
-        (begin
-          (fs-append (chunk-path k) text)
-          (put (string-append (chunk-path k) ".at") at)
-          (put (string-append SNAP "/state") (string-append (num->str k) " "
-            (num->str (+ (string-len text) (if (= k (list-get st 0)) (list-get st 1) 0))))))))))
+        (let (n (records-to p i "" (lambda (piece) (fs-append (chunk-path k) piece)) 0))
+          (begin
+            (put (string-append (chunk-path k) ".at") at)
+            (put (string-append SNAP "/state") (string-append (num->str k) " "
+              (num->str (+ n (if (= k (list-get st 0)) (list-get st 1) 0)))))))))))
   (define snap-advance (lambda ()
     (match (tcp-connect (NODE))
       ((err e) "node unreachable")
       ((ok node)
         (let (r (grow node (snap-at) PAGES))
-          (begin (tcp-close node) (if (string=? r "more") (set-interval "snap" 20) 0) r))))))
+          (begin (tcp-close node) (if (string=? r "more") (set-interval "snap" GAP) 0) r))))))
   ; GET <base>/live/snapshot: the head now, then the chunks (snap-next). No Content-Length:
   ; the response ends when the connection closes.
   (define begin-snapshot (lambda (cid)
@@ -279,22 +286,40 @@
     (if (< j 0) acc (to-cons-from xs (- j 1) (cons (list-get xs j) acc)))))
   (define forget-all (lambda (cs)
     (if (null? cs) 0 (begin (fs-delete (path (car cs))) (forget-all (cdr cs))))))
-  ; every streaming client over one node connection, one pull per page each (pump)
+  ; The streaming pages, one at a time: each catchup tick pumps the pages in turn from the one after
+  ; the last that got events (RR-FILE), and stops at the first that gets some. A page that is caught up
+  ; costs one small pull; one catching up costs a page of events. Serving every page in one tick held
+  ; the viewer for as long as all their pages took (16 pages catching up on a 10 MB field: tens of
+  ; seconds, and every request waited; server3, 12-05).
+  (define RR-FILE "viewer/state/rr")
+  (define rotate (lambda (cs last)   ; the cons list cs from the one after last, then the rest
+    (let (xs (cons-to-list cs (list)))
+      (let (i (index-of xs last 0))
+        (if (< i 0) cs (append-cons (drop-list xs (+ i 1)) (take-list xs (+ i 1))))))))
+  (define cons-to-list (lambda (cs acc) (if (null? cs) acc (cons-to-list (cdr cs) (list-push acc (car cs))))))
+  (define index-of (lambda (xs x i) (if (>= i (length xs)) -1 (if (string=? (list-get xs i) x) i (index-of xs x (+ i 1))))))
+  (define drop-list (lambda (xs i) (slice-list xs i (length xs) (list))))
+  (define take-list (lambda (xs i) (slice-list xs 0 i (list))))
+  (define slice-list (lambda (xs i j acc) (if (>= i j) acc (slice-list xs (+ i 1) j (list-push acc (list-get xs i))))))
+  (define append-cons (lambda (a b) (to-cons (concat-list a b 0))))
+  (define concat-list (lambda (a b i) (if (>= i (length b)) a (concat-list (list-push a (list-get b i)) b (+ i 1)))))
   (define advance-all (lambda (cs)
     (if (= (any-streaming cs) 0) "advanced"
       (match (tcp-connect (NODE))
         ((err e) "node unreachable")
-        ((ok node) (let (more (advance-each cs node 0))
-                     (begin (tcp-close node) (if (= more 1) (set-interval "catchup" 20) 0) "advanced")))))))
+        ((ok node) (let (r (advance-one (rotate cs (conf RR-FILE)) node))
+                     (begin (tcp-close node) (if (string=? r "more") (set-interval "catchup" GAP) 0) "advanced")))))))
   (define any-streaming (lambda (cs)
     (if (null? cs) 0 (if (= (has-prefix (state (car cs)) "at ") 1) 1 (any-streaming (cdr cs))))))
-  (define advance-each (lambda (cs node more)
-    (if (null? cs) more
+  ; pump each streaming page in turn until one gets events -> "more" (pass again soon) or "done"
+  (define advance-one (lambda (cs node)
+    (if (null? cs) "done"
       (let (st (state (car cs)))
         (if (= (has-prefix st "at ") 1)
           (let (r (pump (car cs) node (substring st 3 (string-len st)) PAGES))
-            (advance-each (cdr cs) node (if (string=? r "more") 1 more)))
-          (advance-each (cdr cs) node more))))))
+            (if (string=? r "done") (advance-one (cdr cs) node)
+              (begin (fs-write RR-FILE (car cs)) "more")))
+          (advance-one (cdr cs) node))))))
   (define ping-all (lambda (cs)
     (if (null? cs) "pinged"
       (begin (if (= (has-prefix (state (car cs)) "at ") 1) (page-send (car cs) ": ping\n\n" "ping") 0)
@@ -383,7 +408,7 @@
       (fs-write WATCH-FILE "")
       (fs-delete ADV-MARK)
       (snap-anew)
-      (set-interval "snap" 20)
+      (set-interval "snap" GAP)
       (watch)
       (set-interval "minute" 25000)
       (beat)
