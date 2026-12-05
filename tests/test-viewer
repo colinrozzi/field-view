@@ -8,16 +8,28 @@
 #   or a POST is refused; the 17th concurrent stream gets 503;
 # - in the viewer's session, signing, making a key, dialing anything but the node, and reading
 #   or writing outside its own files are all refused (its manifest).
-#   tests/test-viewer     (THEATER_REPL: a theater-repl with relative requires, wisp #157)
+# With VIEWER_PACKAGE (a package built by package.sh), the same checks run against the bundled
+# viewer under viewer-package.toml.in: none of its code is on disk, and its start file and
+# config come from the manifest (experiment 0290).
+#   tests/test-viewer     (THEATER_REPL: a theater-repl with relative requires, wisp #157;
+#                          for VIEWER_PACKAGE, start-arg and bundles, wisp v0.1.57+)
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 T=$(mktemp -d); P=$(free); N=$(free); V=$(free); O=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
-cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"; cp "$H"/viewer.wisp "$H"/serve-viewer.wisp "$T/root/"
-printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
-sed -e "s|@ROOT@|$T/root|" -e "s|@LISTEN@|127.0.0.1:$V|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@STORES@|$T/stores|" -e "s|@OTHER@|127.0.0.1:$O|" "$H/viewer.toml.in" > "$T/viewer.toml"
+cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"   # the test node's code
+if [ -n "${VIEWER_PACKAGE:-}" ]; then
+  # the package: nothing of the viewer's on disk, its config in the manifest
+  sed -e "s|@PACKAGE@|$(realpath "$VIEWER_PACKAGE")|" -e "s|@BASE@|/personal/f/test|" -e "s|@ROOT@|$T/root|" \
+      -e "s|@LISTEN@|127.0.0.1:$V|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@STORES@|$T/stores|" \
+      "$H/viewer-package.toml.in" > "$T/viewer.toml"
+else
+  cp "$H"/viewer.wisp "$H"/serve-viewer.wisp "$T/root/"
+  printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
+  sed -e "s|@ROOT@|$T/root|" -e "s|@LISTEN@|127.0.0.1:$V|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@STORES@|$T/stores|" -e "s|@OTHER@|127.0.0.1:$O|" "$H/viewer.toml.in" > "$T/viewer.toml"
+fi
 printf '[filesystem]\nroot = "%s"\n[keys]\ndir = "%s"\n' "$T/root" "$T/keys" > "$T/config.toml"
 "$TR" -p "$P" --config "$T/config.toml" serve > "$T/daemon.log" 2>&1 &
 for i in $(seq 1 40); do "$TR" -p "$P" list >/dev/null 2>&1 && break; sleep 0.25; done
@@ -28,9 +40,9 @@ K=$("$TR" -p "$P" new keys)
 # something else listening, for the viewer to fail to dial
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
 trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
-python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" <<'PY'
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" <<'PY'
 import hashlib, socket, subprocess, sys, time
-tr, port, keys, node, view, other, T = sys.argv[1:]
+tr, port, keys, node, view, other, T, mode = sys.argv[1:]
 bad = []
 def ev(sess, form):
     return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
@@ -52,9 +64,10 @@ for name, ok, r in (("x/one", ok1, r1), ("x/two", ok3, r3)):
 # the viewer, under its own manifest
 vs = subprocess.run([tr, "-p", port, "new", "viewer", "--manifest", f"{T}/viewer.toml"], capture_output=True, text=True).stdout.strip()
 if not vs: bad.append("the viewer session didn't start under its manifest")
-start = open(f"{T}/root/serve-viewer.wisp").read()
-r = subprocess.run([tr, "-p", port, "eval", vs, "-"], input=start, capture_output=True, text=True)
-if "error" in r.stdout[-400:]: bad.append(f"the viewer's start file: {r.stdout[-300:]}")
+if mode != "package":   # a package runs its own start file, named by its manifest
+    start = open(f"{T}/root/serve-viewer.wisp").read()
+    r = subprocess.run([tr, "-p", port, "eval", vs, "-"], input=start, capture_output=True, text=True)
+    if "error" in r.stdout[-400:]: bad.append(f"the viewer's start file: {r.stdout[-300:]}")
 for i in range(40):
     try: socket.create_connection(("127.0.0.1", int(view)), timeout=1).close(); break
     except OSError: time.sleep(0.25)
@@ -109,13 +122,16 @@ if "503" not in s: bad.append(f"the 17th stream: {s or 'no answer'}, wanted 503"
 for k in cs: k.close()
 # what the viewer's manifest refuses, from inside its session
 def refused(form):   # an error result, not merely text containing "err" (a file's text can)
-    out = ev(vs, form)
-    return out.startswith("(err") or out.startswith("error")
+    r = subprocess.run([tr, "-p", port, "eval", vs, form], capture_output=True, text=True)
+    out = r.stdout.strip()
+    # an (err ...) value, or an evaluation that failed (a require that can't load exits non-zero)
+    return out.startswith("(err") or out.startswith("error") or r.returncode != 0
 for what, form in (("signing", '(sign "a" "abc")'), ("making a key", '(key-new "z")'),
                    ("dialing another port", f'(tcp-connect "127.0.0.1:{other}")'),
                    ("reading the node's store", '(fs-read-text "field/node")'),
                    ("reading another library file", '(fs-read-text "vendor/field/store.wisp")'),
-                   ("writing outside its state", '(fs-write "x.wisp" "x")')):
+                   ("writing outside its state", '(fs-write "x.wisp" "x")'),
+                   ("loading code from outside its package", '(require store "vendor/field/store.wisp")')):
     if not refused(form): bad.append(f"the viewer's session allows {what}: {ev(vs, form)[:100]}")
 if not ev(vs, f'(match (tcp-connect "127.0.0.1:{node}") ((ok c) "ok") ((err e) e))').strip('"') == "ok":
     bad.append("the viewer can't dial its node")

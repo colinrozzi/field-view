@@ -1,0 +1,99 @@
+# A field viewer as one bundled package (package.sh, experiment 0290): its code is in the package,
+# so it reads and writes only its own state (viewer/, viewer-snap/) and nothing else on disk.
+# Otherwise the same grants as viewer.toml.in (lux, experiment 0266): tcp to its node only and its
+# own listen address; no key (it cannot sign), no process, no runtime, no outgoing http.
+# tests/test-viewer checks the refusals against this manifest too.
+# Filled in per install: @PACKAGE@ (dist/field-viewer.wasm, or its release URL), @ROOT@ (a
+# directory for its state), @LISTEN@ and @NODE@ (127.0.0.1:<port>), @BASE@ (/personal/f/<field>),
+# @STORES@ (a store directory of its own).
+name = "field-viewer"
+version = "0.1.0"
+package = "@PACKAGE@"
+initial_state = "start package-start.wisp\narg listen @LISTEN@\narg node @NODE@\narg base @BASE@"
+
+[[handler]]
+type = "assembler"
+
+[[handler]]
+type = "filesystem"
+path = "@ROOT@"
+
+[[handler]]
+type = "http-client"
+allowed_hosts = []
+
+[[handler]]
+type = "lifecycle"
+monitor = false
+
+[[handler]]
+type = "message-server"
+senders = []
+
+[[handler]]
+type = "podman"
+enabled = false
+
+[[handler]]
+type = "process"
+allowed_programs = []
+max_processes = 0
+
+[[handler]]
+type = "rpc"
+callers = []
+
+[[handler]]
+type = "runtime"
+
+[[handler]]
+type = "self"
+
+[[handler]]
+type = "store"
+base_path = "@STORES@"
+
+[[handler]]
+type = "tcp"
+allowed_listen = ["@LISTEN@"]
+allowed_connect = ["@NODE@"]
+client_tls = { enabled = true, skip_verify = false, auto_handshake = false }
+
+[[handler]]
+type = "terminal"
+
+[[handler]]
+type = "timer"
+
+[[handler]]
+type = "udp"
+allowed_bind_ports = []
+allowed_peers = []
+allowed_multicast_groups = []
+max_sockets = 0
+
+[[handler]]
+type = "wisp-chain"
+chain = false
+
+[[handler]]
+type = "wisp-crypto"
+keys = []
+
+[[handler]]
+type = "wisp-events"
+
+[[handler]]
+type = "wisp-sessions"
+list = false
+
+[[handler]]
+type = "wisp-source"
+
+[permission_policy.file_system]
+type = "restrict"
+config = { read = true, write = true, allowed_paths = ["/viewer", "/viewer-snap"], write_paths = ["/viewer", "/viewer-snap"], execute = false }
+
+[permission_policy.runtime]
+type = "restrict"
+config = { inspect = false, mutate = false }
