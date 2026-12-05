@@ -1,0 +1,96 @@
+# A field viewer (serve-viewer.wisp, viewer.wisp), narrowed to what it needs (lux, experiment 0266):
+# tcp to its node only and its own listen address; reads its own files and the field library's
+# peer.wisp and paths.wisp; writes only its own state (viewer/, viewer-snap/); no key (it cannot
+# sign), no process, no runtime, no outgoing http. tests/test-viewer checks the refusals.
+# Filled in per install: @ROOT@ (the daemon's fs root), @LISTEN@ and @NODE@ (127.0.0.1:<port>),
+# @STORES@ (a store directory of its own).
+name = "field-viewer"
+version = "0.1.0"
+package = "built-in"
+
+[[handler]]
+type = "assembler"
+
+[[handler]]
+type = "filesystem"
+path = "@ROOT@"
+
+[[handler]]
+type = "http-client"
+allowed_hosts = []
+
+[[handler]]
+type = "lifecycle"
+monitor = false
+
+[[handler]]
+type = "message-server"
+senders = []
+
+[[handler]]
+type = "podman"
+enabled = false
+
+[[handler]]
+type = "process"
+allowed_programs = []
+max_processes = 0
+
+[[handler]]
+type = "rpc"
+callers = []
+
+[[handler]]
+type = "runtime"
+
+[[handler]]
+type = "self"
+
+[[handler]]
+type = "store"
+base_path = "@STORES@"
+
+[[handler]]
+type = "tcp"
+allowed_listen = ["@LISTEN@"]
+allowed_connect = ["@NODE@"]
+client_tls = { enabled = true, skip_verify = false, auto_handshake = false }
+
+[[handler]]
+type = "terminal"
+
+[[handler]]
+type = "timer"
+
+[[handler]]
+type = "udp"
+allowed_bind_ports = []
+allowed_peers = []
+allowed_multicast_groups = []
+max_sockets = 0
+
+[[handler]]
+type = "wisp-chain"
+chain = false
+
+[[handler]]
+type = "wisp-crypto"
+keys = []
+
+[[handler]]
+type = "wisp-events"
+
+[[handler]]
+type = "wisp-sessions"
+list = false
+
+[[handler]]
+type = "wisp-source"
+
+[permission_policy.file_system]
+type = "restrict"
+config = { read = true, write = true, allowed_paths = ["/serve-viewer.wisp", "/viewer.wisp", "/viewer.conf", "/vendor/field/peer.wisp", "/vendor/field/paths.wisp", "/viewer", "/viewer-snap"], write_paths = ["/viewer", "/viewer-snap"], execute = false }
+
+[permission_policy.runtime]
+type = "restrict"
+config = { inspect = false, mutate = false }
