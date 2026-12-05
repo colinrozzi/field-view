@@ -1,0 +1,391 @@
+; viewer.wisp — a field, read-only, for colin's browser (field-view, experiment ticket 0266).
+; The read half of experiment's site/live.wisp, pointed at any node: an open page holds one
+; Server-Sent Events connection here and gets every event the node shares after its cursor,
+; then each new one as the node admits it. The page keeps the events and builds its own
+; model; nothing here knows what a branch is. It writes nothing anywhere but its own state.
+;
+;   GET <base>/live?after=<cursor|->   (or a Last-Event-ID header, which the browser sends
+;                                      when it reconnects)
+;   GET <base>/live/snapshot           every event so far in one response, as the stream
+;                                      sends them, ending with an "at" for the cursor they
+;                                      reach, more 1: the stream says when the page is live
+;
+; Anything else (another path, any method but GET) is refused. <base> is the page's path for
+; this field, e.g. /personal/f/sup; the node is its address, e.g. 127.0.0.1:7820.
+;
+; The login is Caddy's, before a request reaches here (forward_auth to the private site's
+; /personal/auth): the viewer never sees a cookie, holds no key and cannot sign (its manifest
+; grants no key and tcp to its node only; tests/test-viewer checks both).
+;
+; What it never sends: an event in private/ (the node doesn't share them; the viewer drops
+; them too), or one whose text holds a CR (a line end in SSE, so it could forge a field of
+; the stream). At most MAX-STREAMS pages stream at once; one more is refused with 503.
+;
+; State, per connection, in viewer/<cid>: "head" while the request is coming in, then
+; "at <cursor>" once streaming, or "snap <k>" while sending a snapshot. viewer/state/ holds
+; the config (node, base) and the viewer's own files; viewer-snap/ the snapshot's chunks.
+(module viewer
+  (provide viewer-connection viewer-data viewer-closed viewer-tick viewer-start)
+  (require peer "vendor/field/peer.wisp")
+
+  ; node pages per client per wake: more than this can run past one evaluation's step
+  ; limit; the catchup timer sends the rest 50 ms later
+  (define PAGES 3)
+  (define MAX-STREAMS 16)
+  (define b-nl (string-ref "\n" 0))
+  (define b-cr (string-ref "\r" 0))
+  (define b-space (string-ref " " 0))
+  (define b-amp (string-ref "&" 0))
+
+  (define split-from (lambda (s b i acc)
+    (let (j (string-index s b i))
+      (let (end (if (< j 0) (string-len s) j))
+        (let (acc2 (if (< i end) (list-push acc (substring s i end)) acc))
+          (if (< j 0) acc2 (split-from s b (+ j 1) acc2)))))))
+  (define has-prefix (lambda (s p)
+    (if (< (string-len s) (string-len p)) 0 (string=? (substring s 0 (string-len p)) p))))
+  (define not-str= (lambda (a b) (if (string=? a b) 0 1)))
+  (define find-str (lambda (s pat i)
+    (if (< (string-len s) (+ i (string-len pat))) -1
+      (if (string=? (substring s i (+ i (string-len pat))) pat) i (find-str s pat (+ i 1))))))
+  (define digits-from (lambda (s i acc)
+    (if (= i (string-len s)) acc
+      (let (d (- (s32 (string-ref s i)) 48))
+        (if (or (< d 0) (< 9 d)) acc (digits-from s (+ i 1) (+ (* acc 10) d)))))))
+  (define exists? (lambda (p) (match (fs-exists p) ((ok b) (if b 1 0)) ((err e) 0))))
+  ; a non-negative integer -> decimal text (live gets this from store.wisp, which the viewer doesn't load)
+  (define num->str (lambda (n)
+    (if (< n 10) (substring "0123456789" n (+ n 1))
+      (string-append (num->str (/ n 10)) (num->str (- n (* 10 (/ n 10))))))))
+
+  ; ── the config ────────────────────────────────────────────────────────
+  (define CONF-NODE "viewer/state/node")
+  (define CONF-BASE "viewer/state/base")
+  (define conf (lambda (p) (match (fs-read-text p) ((ok t) t) ((err e) ""))))
+  (define NODE (lambda () (conf CONF-NODE)))
+  ; the request target, without its query, is exactly <base>/live<rest>
+  (define target-path (lambda (t) (let (q (string-index t (string-ref "?" 0) 0)) (if (< q 0) t (substring t 0 q)))))
+  (define is-path (lambda (target rest) (string=? (target-path target) (string-append (conf CONF-BASE) "/live" rest))))
+
+  (define path (lambda (cid) (string-append "viewer/" cid)))
+  (define state (lambda (cid) (match (fs-read-text (path cid)) ((ok t) t) ((err e) ""))))
+
+  ; ── the request ───────────────────────────────────────────────────────
+  (define header (lambda (head name)
+    (let (i (find-str head (string-append "\r\n" name ":") 0))
+      (if (< i 0) ""
+        (let (s (+ i (+ 3 (string-len name))))
+          (let (e (find-str head "\r\n" s))
+            (trim-left (substring head s (if (< e 0) (string-len head) e)))))))))
+  (define trim-left (lambda (s)
+    (if (and (< 0 (string-len s)) (= (string-ref s 0) b-space)) (trim-left (substring s 1 (string-len s))) s)))
+  (define header-any (lambda (head a b) (let (v (header head a)) (if (string=? v "") (header head b) v))))
+
+  ; a cursor is 64 hex characters, or "" for the start
+  (define hex-ok (lambda (t i)
+    (if (= i (string-len t)) 1
+      (let (n (s32 (string-ref t i)))
+        (if (or (and (<= 48 n) (<= n 57)) (and (<= 97 n) (<= n 102))) (hex-ok t (+ i 1)) 0)))))
+  (define cursor-ok (lambda (c) (if (and (= (string-len c) 64) (= (hex-ok c 0) 1)) c "")))
+  (define query-after (lambda (target)
+    (let (i (find-str target "after=" 0))
+      (if (< i 0) ""
+        (let (e (string-index target b-amp i))
+          (substring target (+ i 6) (if (< e 0) (string-len target) e)))))))
+
+  (define refuse (lambda (cid status)
+    (begin
+      (tcp-send cid (string-append "HTTP/1.1 " status "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"))
+      (fs-delete (path cid))
+      (tcp-close cid)
+      "refused")))
+
+  (define streaming-count (lambda (cs n)
+    (if (null? cs) n (streaming-count (cdr cs) (if (= (has-prefix (state (car cs)) "at ") 1) (+ n 1) n)))))
+
+  (define begin-stream (lambda (cid head)
+    (let (line (substring head 0 (let (e (find-str head "\r\n" 0)) (if (< e 0) (string-len head) e))))
+      (let (w (split-from line b-space 0 (list)))
+        (if (or (< (length w) 2) (not-str= (list-get w 0) "GET")) (refuse cid "405 Method Not Allowed")
+        (if (= (is-path (list-get w 1) "/snapshot") 1) (begin-snapshot cid)
+        (if (= (is-path (list-get w 1) "") 0) (refuse cid "404 Not Found")
+        (if (<= MAX-STREAMS (streaming-count (clients) 0)) (refuse cid "503 Service Unavailable")
+          (let (from (let (l (cursor-ok (header-any head "Last-Event-ID" "last-event-id")))
+                       (if (string=? l "") (cursor-ok (query-after (list-get w 1))) l)))
+            (begin
+              (tcp-send cid (string-append
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+                "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n: hello\n\n"))
+              (fs-write (path cid) (string-append "at " from))
+              (set-interval "catchup" 20)
+              "streaming"))))))))))
+
+  ; ── streaming ─────────────────────────────────────────────────────────
+  ; one pull record "<id> <scope> <kind> <len>\n<file>" -> SSE text, or "" for one the viewer
+  ; never sends: in private/, or with a CR anywhere (an SSE line end, so its text could start
+  ; a field of the stream; the page parses data lines, never markup, and escapes what it shows)
+  (define sendable (lambda (w file)
+    (if (= (has-prefix (list-get w 1) "private/") 1) 0
+      (if (or (<= 0 (string-index file b-cr 0)) (<= 0 (string-index (list-get w 1) b-cr 0)) (<= 0 (string-index (list-get w 2) b-cr 0))) 0 1))))
+  (define sse-event (lambda (w file)
+    (if (= (sendable w file) 0) ""
+      (string-append "event: ev\ndata: " (list-get w 0) " " (list-get w 1) " " (list-get w 2) "\n"
+                     (data-lines file 0 "") "\n"))))
+  ; every line of text from i as "data: <line>\n", blank ones too (a bare blank line would
+  ; end the SSE event early)
+  (define data-lines (lambda (text i out)
+    (if (> i (string-len text)) out
+      (let (j (string-index text b-nl i))
+        (let (end (if (< j 0) (string-len text) j))
+          (let (out2 (string-append out "data: " (substring text i end) "\n"))
+            (if (< j 0) out2 (data-lines text (+ j 1) out2))))))))
+
+  ; the records of a pull payload p from i -> SSE text
+  (define records (lambda (p i out)
+    (if (>= i (string-len p)) out
+      (let (j (string-index p b-nl i))
+        (if (< j 0) out
+          (let (w (split-from (substring p i j) b-space 0 (list)))
+            (if (< (length w) 4) out
+              (let (end (+ (+ j 1) (digits-from (list-get w 3) 0 0)))
+                (if (< (string-len p) end) out
+                  (records p end (string-append out (sse-event w (substring p (+ j 1) end)))))))))))))
+
+  ; Every send to a page goes through page-send; one that fails is logged to DROPS-FILE as
+  ; "<unix s> <cid> <bytes> <what>: <error>" and the page is forgotten -> 1 sent, 0 dropped
+  (define DROPS-FILE "viewer/state/drops")
+  (define DROPS-MAX 65536)
+  (define page-send (lambda (cid text what)
+    (match (tcp-send cid text)
+      ((ok n) 1)
+      ((err e)
+        (begin
+          (match (fs-read-text DROPS-FILE)
+            ((ok t) (if (< DROPS-MAX (string-len t)) (begin (fs-delete (string-append DROPS-FILE ".old")) (fs-rename DROPS-FILE (string-append DROPS-FILE ".old"))) 0))
+            ((err x) 0))
+          (fs-append DROPS-FILE (string-append (num->str (s32 (/ (now) 1000u64))) " " cid " " (num->str (string-len text)) " " what ": " e "\n"))
+          (fs-delete (path cid))
+          0)))))
+
+  ; send cid what the node has after its cursor, up to n pages -> "more", "done" or "dropped"
+  (define pump (lambda (cid node after n)
+    (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
+      (if (= (list-get f 0) 0) "done"
+        (let (p (list-get f 1))
+          (let (j (string-index p b-nl 0))
+            (let (head (split-from (substring p 0 j) b-space 0 (list)))
+              (let (cursor (list-get head 0))
+                (if (or (string=? cursor "-") (string=? cursor after))
+                  (begin (page-send cid (string-append "event: at\ndata: " (if (string=? after "") "-" after) " 0\n\n") "stream") "done")
+                  (if (= (page-send cid (string-append (records p (+ j 1) "") "event: at\nid: " cursor "\ndata: " cursor " " (list-get head 1) "\n\n") "stream") 0) "dropped"
+                    (begin
+                      (fs-write (path cid) (string-append "at " cursor))
+                      (if (string=? (list-get head 1) "1")
+                        (if (< 1 n) (pump cid node cursor (- n 1)) "more")
+                        "done"))))))))))))
+
+  ; ── the snapshot ──────────────────────────────────────────────────────
+  ; viewer-snap/<k> are chunks of SSE text, about CHUNK bytes each, oldest first;
+  ; viewer-snap/<k>.at is the cursor after chunk k's last event; viewer-snap/state is
+  ; "<k> <bytes>", the chunk being filled. A snapshot goes out one chunk per wake.
+  (define CHUNK 16384)
+  (define SNAP "viewer-snap")
+  (define snap-state (lambda ()
+    (match (fs-read-text (string-append SNAP "/state"))
+      ((ok t) (let (i (string-index t b-space 0)) (list (digits-from t 0 0) (digits-from t (+ i 1) 0))))
+      ((err e) (list 0 0)))))
+  (define chunk-path (lambda (k) (string-append SNAP "/" (num->str k))))
+  ; small files are replaced whole: written to a .tmp beside them and renamed over
+  (define put (lambda (p text)
+    (let (t (string-append p ".tmp"))
+      (match (fs-write t text)
+        ((err e) (put-failed p "write"))
+        ((ok x) (match (fs-rename t p) ((ok y) "ok") ((err e) (put-failed p "rename"))))))))
+  (define put-failed (lambda (p step)
+    (begin (fs-append "viewer/state/put-failed" (string-append p ": the " step " failed\n")) "failed")))
+  (define chunk-at (lambda (k) (match (fs-read-text (string-append (chunk-path k) ".at")) ((ok t) t) ((err e) ""))))
+  (define snap-at (lambda () (let (st (snap-state)) (chunk-at (list-get st 0)))))
+  ; append what the node has after the snapshot's cursor, up to n pages -> "more" or "done"
+  (define grow (lambda (node after n)
+    (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
+      (if (= (list-get f 0) 0) "done"
+        (let (p (list-get f 1))
+          (let (j (string-index p b-nl 0))
+            (let (head (split-from (substring p 0 j) b-space 0 (list)))
+              (let (cursor (list-get head 0))
+                (if (or (string=? cursor "-") (string=? cursor after)) "done"
+                  (begin
+                    (snap-append (records p (+ j 1) "") cursor)
+                    (if (string=? (list-get head 1) "1")
+                      (if (< 1 n) (grow node cursor (- n 1)) "more")
+                      "done")))))))))))
+  (define snap-append (lambda (text at)
+    (let (st (snap-state))
+      (let (k (if (< CHUNK (list-get st 1)) (+ (list-get st 0) 1) (list-get st 0)))
+        (begin
+          (fs-append (chunk-path k) text)
+          (put (string-append (chunk-path k) ".at") at)
+          (put (string-append SNAP "/state") (string-append (num->str k) " "
+            (num->str (+ (string-len text) (if (= k (list-get st 0)) (list-get st 1) 0))))))))))
+  (define snap-advance (lambda ()
+    (match (tcp-connect (NODE))
+      ((err e) "node unreachable")
+      ((ok node)
+        (let (r (grow node (snap-at) PAGES))
+          (begin (tcp-close node) (if (string=? r "more") (set-interval "snap" 20) 0) r))))))
+  ; GET <base>/live/snapshot: the head now, then the chunks (snap-next). No Content-Length:
+  ; the response ends when the connection closes.
+  (define begin-snapshot (lambda (cid)
+    (begin
+      (tcp-send cid "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+      (fs-write (path cid) "snap 0")
+      (set-interval "snapout" 20)
+      "snapshot")))
+  ; "snapout": one chunk to the first client still waiting for its snapshot, one per wake in all
+  (define snap-next (lambda (cs)
+    (if (null? cs) "no snapshots"
+      (let (st (state (car cs)))
+        (if (= (has-prefix st "snap ") 1)
+          (begin (send-chunk (car cs) (digits-from st 5 0)) (set-interval "snapout" 20) "sent")
+          (snap-next (cdr cs)))))))
+  ; chunk k; after the last, an "at" for its cursor (more 1: the stream says when the page
+  ; is live), and close
+  (define send-chunk (lambda (cid k)
+    (let (st (snap-state))
+      (let (text (match (fs-read-text (chunk-path k)) ((ok t) t) ((err e) "")))
+        (let (at (chunk-at k))
+          (if (= (page-send cid text "snapshot") 0) "dropped"
+            (if (< k (list-get st 0))
+              (begin (fs-write (path cid) (string-append "snap " (num->str (+ k 1)))) "more")
+              (begin
+                (page-send cid (string-append "event: at\n" (if (string=? at "") "" (string-append "id: " at "\n"))
+                                              "data: " (if (string=? at "") "-" at) " 1\n\n") "snapshot")
+                (fs-delete (path cid))
+                (tcp-close cid)
+                "done"))))))))
+
+  ; the connections: the files in viewer/ (viewer/state/ is the viewer's own, not one)
+  (define file-names (lambda (es i acc)
+    (if (>= i (length es)) acc
+      (file-names es (+ i 1) (match (list-get es i) ((dir-entry name d) (if d acc (list-push acc name))))))))
+  (define names (lambda (es i acc)
+    (if (>= i (length es)) acc
+      (names es (+ i 1) (match (list-get es i) ((dir-entry name d) (list-push acc name)))))))
+  (define clients (lambda ()
+    (match (fs-list "viewer") ((ok es) (to-cons (file-names es 0 (list)))) ((err e) (list)))))
+  ; a list built with list-push, as cons cells, built from the end in a tail call
+  (define to-cons (lambda (xs) (to-cons-from xs (- (length xs) 1) (list))))
+  (define to-cons-from (lambda (xs j acc)
+    (if (< j 0) acc (to-cons-from xs (- j 1) (cons (list-get xs j) acc)))))
+  (define forget-all (lambda (cs)
+    (if (null? cs) 0 (begin (fs-delete (path (car cs))) (forget-all (cdr cs))))))
+  ; every streaming client over one node connection, one pull per page each (pump)
+  (define advance-all (lambda (cs)
+    (if (= (any-streaming cs) 0) "advanced"
+      (match (tcp-connect (NODE))
+        ((err e) "node unreachable")
+        ((ok node) (let (more (advance-each cs node 0))
+                     (begin (tcp-close node) (if (= more 1) (set-interval "catchup" 20) 0) "advanced")))))))
+  (define any-streaming (lambda (cs)
+    (if (null? cs) 0 (if (= (has-prefix (state (car cs)) "at ") 1) 1 (any-streaming (cdr cs))))))
+  (define advance-each (lambda (cs node more)
+    (if (null? cs) more
+      (let (st (state (car cs)))
+        (if (= (has-prefix st "at ") 1)
+          (let (r (pump (car cs) node (substring st 3 (string-len st)) PAGES))
+            (advance-each (cdr cs) node (if (string=? r "more") 1 more)))
+          (advance-each (cdr cs) node more))))))
+  (define ping-all (lambda (cs)
+    (if (null? cs) "pinged"
+      (begin (if (= (has-prefix (state (car cs)) "at ") 1) (page-send (car cs) ": ping\n\n" "ping") 0)
+             (ping-all (cdr cs))))))
+
+  ; ── the watch on the node ─────────────────────────────────────────────
+  (define WATCH-FILE "viewer/state/watch")
+  (define watching (lambda () (conf WATCH-FILE)))
+  (define watch (lambda ()
+    (if (not-str= (watching) "") "already"
+      (match (tcp-connect (NODE))
+        ((err e) "node unreachable")
+        ((ok c) (begin (tcp-set-active c "active") (tcp-send c "watch\n") (fs-write WATCH-FILE c) "watching"))))))
+
+  ; ── bounds on reads and sends (as live's, 2026-11-24) ─────────────────
+  (define WAIT 20000)
+  (define SEND-WAIT 10000)
+  (define read-deadline (lambda ()
+    (if (<= 0 (find-str (help "tcp") "tcp-set-read-timeout" 0)) (tcp-set-read-timeout WAIT) "no read timeout on this daemon")))
+  (define send-deadline (lambda ()
+    (if (<= 0 (find-str (help "tcp") "tcp-set-write-timeout" 0)) (tcp-set-write-timeout SEND-WAIT) "no write timeout on this daemon")))
+
+  ; ── handlers ──────────────────────────────────────────────────────────
+  (define ADV-MARK "viewer/state/adv")
+  (define ADV-WAIT 300)
+  (define conn-run (lambda (cid)
+    (begin (tcp-activate cid) (tcp-set-active cid "active") (fs-write (path cid) "head") "connected")))
+  (define data-run (lambda (e)
+    (let (cid (car e))
+      (if (string=? cid (watching))   ; a new head: one pass ADV-WAIT ms later for however many arrive
+        (if (= (exists? ADV-MARK) 1) "queued" (begin (fs-write ADV-MARK "") (set-interval "adv" ADV-WAIT) "queued"))
+        (let (st (state cid))
+          (if (= (has-prefix st "head") 1)
+            (let (buf (string-append (substring st 4 (string-len st)) (bytes->string (car (cdr e)))))
+              (let (h (find-str buf "\r\n\r\n" 0))
+                (if (< h 0)
+                  (if (< 8000 (string-len buf)) (refuse cid "431 Request Header Fields Too Large")
+                    (begin (fs-write (path cid) (string-append "head" buf)) "partial"))
+                  (begin-stream cid (substring buf 0 (+ h 2))))))
+            "ignored"))))))
+  (define closed-run (lambda (e)
+    (let (cid (car e))
+      (if (string=? cid (watching)) (begin (fs-write WATCH-FILE "") "unwatched")
+        (begin (fs-delete (path cid)) "closed")))))
+  ; "catchup": more pages are waiting; "snap": more for the snapshot; "snapout": a snapshot is
+  ; being sent; "adv": the watch saw something new; "minute": keepalive, and re-open the watch
+  (define tick-run (lambda (name)
+    (if (string=? name "adv") (begin (clear-interval "adv") (fs-delete ADV-MARK) (clear-interval "catchup") (snap-advance) (advance-all (clients)))
+    (if (string=? name "catchup") (begin (clear-interval "catchup") (advance-all (clients)))
+    (if (string=? name "snap") (begin (clear-interval "snap") (snap-advance))
+    (if (string=? name "snapout") (begin (clear-interval "snapout") (snap-next (clients)))
+      (begin (beat) (watch) (snap-advance) (ping-all (clients)) (advance-all (clients)))))))))
+
+  ; each handler writes BUSY-FILE on entry and deletes it on return, so a hang names its call;
+  ; the minute tick writes BEAT-FILE for a watchdog
+  (define BUSY-FILE "viewer/state/busy")
+  (define BEAT-FILE "viewer/state/beat")
+  (define unix-s (lambda () (num->str (s32 (/ (now) 1000u64)))))
+  (define beat (lambda () (fs-write BEAT-FILE (string-append (unix-s) "\n"))))
+  (define busy (lambda (what arg f)
+    (begin
+      (fs-write BUSY-FILE (string-append (unix-s) " " what " " arg "\n"))
+      (let (r (f)) (begin (fs-delete BUSY-FILE) r)))))
+  (define viewer-connection (lambda (cid) (busy "connection" cid (lambda () (conn-run cid)))))
+  (define viewer-data (lambda (e) (busy "data" (car e) (lambda () (data-run e)))))
+  (define viewer-closed (lambda (e) (busy "closed" (car e) (lambda () (closed-run e)))))
+  (define viewer-tick (lambda (name) (busy "tick" name (lambda () (tick-run name)))))
+
+  ; the snapshot is built anew on every start (a viewer's field is small; live keeps its own)
+  (define forget-files (lambda (fs)
+    (if (null? fs) 0 (begin (fs-delete (string-append SNAP "/" (car fs))) (forget-files (cdr fs))))))
+  (define snap-anew (lambda ()
+    (begin
+      (match (fs-list SNAP) ((ok es) (forget-files (to-cons (names es 0 (list))))) ((err e) 0))
+      (fs-mkdir SNAP))))
+  ; addr: where to listen (127.0.0.1:<port>); node: the node to read; base: the page path
+  (define viewer-start (lambda (addr node base)
+    (begin
+      (fs-mkdir "viewer")
+      (fs-mkdir "viewer/state")
+      (fs-write CONF-NODE node)
+      (fs-write CONF-BASE base)
+      (read-deadline)
+      (send-deadline)
+      (forget-all (clients))
+      (fs-write WATCH-FILE "")
+      (fs-delete ADV-MARK)
+      (snap-anew)
+      (set-interval "snap" 20)
+      (watch)
+      (set-interval "minute" 25000)
+      (beat)
+      (tcp-listen addr))))
+)

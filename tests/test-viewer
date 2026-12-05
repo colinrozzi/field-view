@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# tests/test-viewer — the field viewer end to end on a throwaway daemon: a test node (the field
+# at vendor/field), the viewer under its own manifest (viewer.toml.in), events admitted by a key
+# session. Checks what it serves and what it refuses (experiment 0266, lux's conditions):
+# - the snapshot and the stream carry the node's events, never one in private/ or with a CR;
+# - a new event reaches an open stream;
+# - only GET <base>/live and <base>/live/snapshot answer: another path, ../ (plain or encoded),
+#   or a POST is refused; the 17th concurrent stream gets 503;
+# - in the viewer's session, signing, making a key, dialing anything but the node, and reading
+#   or writing outside its own files are all refused (its manifest).
+#   tests/test-viewer     (THEATER_REPL: a theater-repl with relative requires, wisp #157)
+set -u
+H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
+free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+T=$(mktemp -d); P=$(free); N=$(free); V=$(free); O=$(free)
+trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
+mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
+cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"; cp "$H"/viewer.wisp "$H"/serve-viewer.wisp "$T/root/"
+printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
+sed -e "s|@ROOT@|$T/root|" -e "s|@LISTEN@|127.0.0.1:$V|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@STORES@|$T/stores|" -e "s|@OTHER@|127.0.0.1:$O|" "$H/viewer.toml.in" > "$T/viewer.toml"
+printf '[filesystem]\nroot = "%s"\n[keys]\ndir = "%s"\n' "$T/root" "$T/keys" > "$T/config.toml"
+"$TR" -p "$P" --config "$T/config.toml" serve > "$T/daemon.log" 2>&1 &
+for i in $(seq 1 40); do "$TR" -p "$P" list >/dev/null 2>&1 && break; sleep 0.25; done
+s=$("$TR" -p "$P" new node)
+"$H/vendor/field/tests/node-start" t "$N" "$T/root" | "$TR" -p "$P" eval "$s" - >/dev/null 2>&1
+for i in $(seq 1 40); do ss -ltn | grep -q ":$N " && break; sleep 0.25; done
+K=$("$TR" -p "$P" new keys)
+# something else listening, for the viewer to fail to dial
+python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
+trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" <<'PY'
+import hashlib, socket, subprocess, sys, time
+tr, port, keys, node, view, other, T = sys.argv[1:]
+bad = []
+def ev(sess, form):
+    return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
+def key(name):
+    return ev(keys, f'(match (key-public "{name}") ((ok p) p) ((err e) (match (key-new "{name}") ((ok p) p) ((err x) ""))))').strip('"')
+A = key("a")
+def admit(scope, kind, body):
+    text = f"field 1\nauthor {A}\nscope {scope}\nkind {kind}\ntime {int(time.time() * 1000)}\nbody {len(body.encode())}\n{body}"
+    eid = hashlib.sha256(text.encode()).hexdigest()
+    sig = ev(keys, f'(match (sign "a" "{eid}") ((ok v) v) ((err e) e))').strip('"')
+    c = socket.create_connection(("127.0.0.1", int(node))); c.sendall(f"admit {sig} {len(text.encode())}\n".encode() + text.encode())
+    r = c.recv(4096).decode().strip(); c.close()
+    return eid, r.startswith("ok"), r[:80]
+e1, ok1, r1 = admit("x/one", "x.note", "hello")
+e2, ok2, r2 = admit("private/colin", "x.note", "a secret")
+e3, ok3, r3 = admit("x/two", "x.note", "line one\nline two")
+for name, ok, r in (("x/one", ok1, r1), ("x/two", ok3, r3)):
+    if not ok: bad.append(f"the node refused {name}: {r}")
+# the viewer, under its own manifest
+vs = subprocess.run([tr, "-p", port, "new", "viewer", "--manifest", f"{T}/viewer.toml"], capture_output=True, text=True).stdout.strip()
+if not vs: bad.append("the viewer session didn't start under its manifest")
+start = open(f"{T}/root/serve-viewer.wisp").read()
+r = subprocess.run([tr, "-p", port, "eval", vs, "-"], input=start, capture_output=True, text=True)
+if "error" in r.stdout[-400:]: bad.append(f"the viewer's start file: {r.stdout[-300:]}")
+for i in range(40):
+    try: socket.create_connection(("127.0.0.1", int(view)), timeout=1).close(); break
+    except OSError: time.sleep(0.25)
+time.sleep(1.5)   # the snapshot builds a few pages per wake
+def http(method, target, body=b"", read=1.5):
+    c = socket.create_connection(("127.0.0.1", int(view)), timeout=5)
+    c.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    out = b""; end = time.time() + read
+    c.settimeout(0.3)
+    while time.time() < end:
+        try:
+            d = c.recv(65536)
+            if not d: break
+            out += d
+        except socket.timeout: pass
+    c.close(); return out.decode(errors="replace")
+def status(r): return r.split("\r\n", 1)[0]
+snap = http("GET", "/personal/f/test/live/snapshot")
+if "200" not in status(snap): bad.append(f"the snapshot: {status(snap)}")
+if e1 not in snap or e3 not in snap: bad.append("the snapshot lacks the node's events")
+if e2 in snap or "a secret" in snap: bad.append("the snapshot carries a private/ event")
+if "event: at" not in snap: bad.append("the snapshot doesn't end with an 'at'")
+if "data: line two" not in snap: bad.append("a two-line event's lines aren't each a data line")
+# a new event reaches an open stream
+c = socket.create_connection(("127.0.0.1", int(view)), timeout=5)
+c.sendall(b"GET /personal/f/test/live?after=- HTTP/1.1\r\nHost: x\r\n\r\n")
+time.sleep(1.0)
+e4, ok4, r4 = admit("x/three", "x.note", "arrives live")
+e5, ok5, r5 = admit("private/colin", "x.note", "another secret")
+got = b""; end = time.time() + 4; c.settimeout(0.3)
+while time.time() < end and e4.encode() not in got:
+    try: got += c.recv(65536)
+    except socket.timeout: pass
+c.close(); g = got.decode(errors="replace")
+if "text/event-stream" not in g: bad.append(f"the stream's head: {g[:120]!r}")
+if e4 not in g: bad.append("a new event didn't reach the open stream")
+if e5 in g or "another secret" in g: bad.append("the stream carried a private/ event")
+# refusals
+for t, want in (("/personal/f/test/live/../x", "404"), ("/personal/f/test/live/%2e%2e/x", "404"), ("/personal/f/test/x", "404"),
+                ("/personal/live", "404"), ("/personal/f/other/live", "404"), ("/personal/f/test/live/blob/ab", "404")):
+    s = status(http("GET", t, read=0.8))
+    if want not in s: bad.append(f"GET {t}: {s or 'no answer'}, wanted {want}")
+s = status(http("POST", "/personal/f/test/live", b"x", read=0.8))
+if "405" not in s: bad.append(f"POST: {s or 'no answer'}, wanted 405")
+# the 17th concurrent stream
+cs = []
+for i in range(16):
+    k = socket.create_connection(("127.0.0.1", int(view)), timeout=5); k.sendall(b"GET /personal/f/test/live HTTP/1.1\r\nHost: x\r\n\r\n"); cs.append(k)
+time.sleep(1.0)
+s = status(http("GET", "/personal/f/test/live", read=1.0))
+if "503" not in s: bad.append(f"the 17th stream: {s or 'no answer'}, wanted 503")
+for k in cs: k.close()
+# what the viewer's manifest refuses, from inside its session
+def refused(form):   # an error result, not merely text containing "err" (a file's text can)
+    out = ev(vs, form)
+    return out.startswith("(err") or out.startswith("error")
+for what, form in (("signing", '(sign "a" "abc")'), ("making a key", '(key-new "z")'),
+                   ("dialing another port", f'(tcp-connect "127.0.0.1:{other}")'),
+                   ("reading the node's store", '(fs-read-text "field/node")'),
+                   ("reading another library file", '(fs-read-text "vendor/field/store.wisp")'),
+                   ("writing outside its state", '(fs-write "x.wisp" "x")')):
+    if not refused(form): bad.append(f"the viewer's session allows {what}: {ev(vs, form)[:100]}")
+if not ev(vs, f'(match (tcp-connect "127.0.0.1:{node}") ((ok c) "ok") ((err e) e))').strip('"') == "ok":
+    bad.append("the viewer can't dial its node")
+for b in bad: print("FAIL", b)
+print("test-viewer:", "ok" if not bad else f"{len(bad)} failed")
+sys.exit(1 if bad else 0)
+PY
