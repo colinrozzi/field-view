@@ -1,6 +1,7 @@
 ; serve-viewer.wisp — start a field viewer (viewer.wisp) in this session: the start file for a
 ; viewer service. viewer.conf, beside it, says where: three lines "listen 127.0.0.1:<port>",
-; "node 127.0.0.1:<port>" and "base /personal/f/<field>". Caddy sends <base>/live here, after
+; "node 127.0.0.1:<port>" and "base /personal/f/<field>", and optionally "scopes a,b/c" (the
+; scope prefixes it serves; every scope the node shares without it). Caddy sends <base>/live here, after
 ; its forward_auth to the private site's /personal/auth.
 (require viewer "viewer.wisp")
 (event-buffer 64)
@@ -17,4 +18,5 @@
         (let (e (string-index t (string-ref "\n" 0) s))
           (substring t s (if (< e 0) (string-len t) e))))
       (conf-scan t pat (+ i 1))))))
-(viewer-start (conf-get "listen") (conf-get "node") (conf-get "base"))
+(define scopes (let (s (conf-get "scopes")) (if (string=? s "") "*" s)))
+(viewer-start (conf-get "listen") (conf-get "node") (conf-get "base") "" scopes)
