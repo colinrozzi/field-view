@@ -4,29 +4,42 @@
 # session. Checks what it serves and what it refuses (experiment 0266, lux's conditions):
 # - the snapshot and the stream carry the node's events, never one in private/ or with a CR;
 # - a new event reaches an open stream;
-# - only GET <base>/live and <base>/live/snapshot answer: another path, ../ (plain or encoded),
-#   or a POST is refused; the 17th concurrent stream gets 503;
+# - only GET <base>/live, <base>/live/snapshot and the page (<base>, <base>/, app.js, app.css,
+#   each with a strict CSP) answer: another path, ../ (plain or encoded), or a POST is refused;
+#   the 17th concurrent stream gets 503;
 # - in the viewer's session, signing, making a key, dialing anything but the node, and reading
 #   or writing outside its own files are all refused (its manifest).
-# With VIEWER_PACKAGE (a package built by package.sh), the same checks run against the bundled
-# viewer under viewer-package.toml.in: none of its code is on disk, and its start file and
-# config come from the manifest (experiment 0290).
+# With VIEWER_PACKAGE (a package built by package.sh or the flake), the same checks run against the
+# bundled viewer under package/field-viewer.toml: none of its code is on disk, its start file and
+# config come from the manifest (experiment 0290), and it evaluates nothing sent to it. Then a
+# second viewer with arg scopes serves only those scopes, on whole segments, and malformed scopes
+# stop the start (experiment 0348).
 #   tests/test-viewer     (THEATER_REPL: a theater-repl with relative requires, wisp #157;
-#                          for VIEWER_PACKAGE, start-arg and bundles, wisp v0.1.57+)
+#                          for VIEWER_PACKAGE, bundle --manifest, wisp v0.1.88 as pinned in WISP)
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); N=$(free); V=$(free); O=$(free)
+T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); O=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
 cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"   # the test node's code
 if [ -n "${VIEWER_PACKAGE:-}" ]; then
   # the package: nothing of the viewer's on disk, its config in the manifest
-  sed -e "s|@PACKAGE@|$(realpath "$VIEWER_PACKAGE")|" -e "s|@BASE@|/personal/f/test|" -e "s|@ROOT@|$T/root|" \
-      -e "s|@LISTEN@|127.0.0.1:$V|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@STORES@|$T/stores|" \
-      "$H/viewer-package.toml.in" > "$T/viewer.toml"
+  # pkgman OUT LISTEN DIR SCOPES: the template filled in, state in <root>/DIR
+  pkgman() {
+    sed -e "s|@PACKAGE@|$(realpath "$VIEWER_PACKAGE")|" -e "s|@BASE@|/personal/f/test|" -e "s|@ROOT@|$T/root|" \
+        -e "s|@LISTEN@|127.0.0.1:$2|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@DIR@|$3/|" -e "s|@PATH@|/$3|" \
+        -e "s|@SCOPES@|$4|" "$H/package/field-viewer.toml" > "$1"
+    mkdir -p "$T/root/$3"
+  }
+  pkgman "$T/viewer.toml" "$V" all '*'
+  # a second viewer serving some scopes only (experiment 0348), and starts its args refuse
+  pkgman "$T/viewer-some.toml" "$V2" some 'x/one,pub/'
+  pkgman "$T/viewer-bad1.toml" "$(free)" bad1 'x//y'
+  pkgman "$T/viewer-bad2.toml" "$(free)" bad2 'x/..'
+  pkgman "$T/viewer-bad3.toml" "$(free)" bad3 'x,'
 else
-  cp "$H"/viewer.wisp "$H"/serve-viewer.wisp "$T/root/"
+  cp "$H"/viewer.wisp "$H"/page.wisp "$H"/serve-viewer.wisp "$T/root/"
   printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
   sed -e "s|@ROOT@|$T/root|" -e "s|@LISTEN@|127.0.0.1:$V|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@STORES@|$T/stores|" -e "s|@OTHER@|127.0.0.1:$O|" "$H/viewer.toml.in" > "$T/viewer.toml"
 fi
@@ -39,10 +52,10 @@ for i in $(seq 1 40); do ss -ltn | grep -q ":$N " && break; sleep 0.25; done
 K=$("$TR" -p "$P" new keys)
 # something else listening, for the viewer to fail to dial
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
-trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
-python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" <<'PY'
+trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; [ -z "${KEEP:-}" ] || cp -r "$T" "$KEEP"; rm -rf "${T:?}"' EXIT
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" <<'PY'
 import hashlib, socket, subprocess, sys, time
-tr, port, keys, node, view, other, T, mode = sys.argv[1:]
+tr, port, keys, node, view, other, T, mode, view2 = sys.argv[1:]
 bad = []
 def ev(sess, form):
     return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
@@ -72,8 +85,8 @@ for i in range(40):
     try: socket.create_connection(("127.0.0.1", int(view)), timeout=1).close(); break
     except OSError: time.sleep(0.25)
 time.sleep(1.5)   # the snapshot builds a few pages per wake
-def http(method, target, body=b"", read=1.5):
-    c = socket.create_connection(("127.0.0.1", int(view)), timeout=5)
+def http(method, target, body=b"", read=1.5, at=None):
+    c = socket.create_connection(("127.0.0.1", int(at or view)), timeout=5)
     c.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
     out = b""; end = time.time() + read
     c.settimeout(0.3)
@@ -120,21 +133,80 @@ time.sleep(1.0)
 s = status(http("GET", "/personal/f/test/live", read=1.0))
 if "503" not in s: bad.append(f"the 17th stream: {s or 'no answer'}, wanted 503")
 for k in cs: k.close()
+# the page (experiment 0348): <base> and <base>/ the HTML, app.js and app.css, each with the CSP
+for t, typ in (("/personal/f/test", "text/html"), ("/personal/f/test/", "text/html"),
+               ("/personal/f/test/app.js", "text/javascript"), ("/personal/f/test/app.css", "text/css")):
+    r = http("GET", t, read=1.0)
+    head = r.split("\r\n\r\n", 1)[0].lower()
+    if "200" not in status(r): bad.append(f"GET {t}: {status(r) or 'no answer'}, wanted 200")
+    elif f"content-type: {typ}" not in head: bad.append(f"GET {t}: not {typ}: {head[:200]!r}")
+    elif "content-security-policy: default-src 'none'; script-src 'self'" not in head: bad.append(f"GET {t}: no strict CSP: {head[:300]!r}")
+    elif "x-content-type-options: nosniff" not in head: bad.append(f"GET {t}: no nosniff")
+page = http("GET", "/personal/f/test/", read=1.0)
+if '<script src="app.js"' not in page or "<script>" in page: bad.append("the page's script isn't app.js alone")
+if "textContent" not in http("GET", "/personal/f/test/app.js", read=1.0): bad.append("app.js doesn't set text")
+if "innerHTML" in http("GET", "/personal/f/test/app.js", read=1.0): bad.append("app.js uses innerHTML")
+if "200" in status(http("GET", "/personal/f/test/app.jsx", read=0.8)): bad.append("GET app.jsx answered 200")
+# scopes (experiment 0348; the package's arg scopes): a viewer for x/one and pub/ sends those
+# scopes and what is under them, on whole segments only, and nothing else
+if mode == "package":
+    some = {s: admit(s, "x.note", f"in {s}")[0] for s in ("x/one/sub", "pub", "pub/a", "publicity", "x/onex", "x", "pub/./a", "pub//a")}
+    vs2 = subprocess.run([tr, "-p", port, "new", "viewer-some", "--manifest", f"{T}/viewer-some.toml"], capture_output=True, text=True).stdout.strip()
+    for i in range(40):
+        try: socket.create_connection(("127.0.0.1", int(view2)), timeout=1).close(); break
+        except OSError: time.sleep(0.25)
+    time.sleep(2.0)
+    snap2 = http("GET", "/personal/f/test/live/snapshot", read=2.0, at=view2)
+    want = {"x/one": e1, "x/one/sub": some["x/one/sub"], "pub": some["pub"], "pub/a": some["pub/a"]}
+    for sc, eid in want.items():
+        if eid not in snap2: bad.append(f"the scoped viewer's snapshot lacks {sc}")
+    for sc in ("publicity", "x/onex", "x", "pub/./a", "pub//a"):
+        if some[sc] in snap2: bad.append(f"the scoped viewer's snapshot carries {sc}")
+    if e3 in snap2 or e2 in snap2: bad.append("the scoped viewer's snapshot carries x/two or private/")
+    c = socket.create_connection(("127.0.0.1", int(view2)), timeout=5)
+    c.sendall(b"GET /personal/f/test/live?after=- HTTP/1.1\r\nHost: x\r\n\r\n")
+    time.sleep(1.0)
+    e6 = admit("x/one", "x.note", "scoped live")[0]; e7 = admit("x/two", "x.note", "not for it")[0]
+    got = b""; end = time.time() + 4; c.settimeout(0.3)
+    while time.time() < end and e6.encode() not in got:
+        try: got += c.recv(65536)
+        except socket.timeout: pass
+    time.sleep(0.5)
+    try: got += c.recv(65536)
+    except socket.timeout: pass
+    c.close()
+    if e6.encode() not in got: bad.append("a new x/one event didn't reach the scoped stream")
+    if e7.encode() in got or some["publicity"].encode() in got: bad.append("the scoped stream carried a scope it doesn't serve")
+    # a malformed scopes arg stops the start: nothing listens
+    for b in ("bad1", "bad2", "bad3"):
+        subprocess.run([tr, "-p", port, "new", f"viewer-{b}", "--manifest", f"{T}/viewer-{b}.toml"], capture_output=True, text=True)
+        lp = [l for l in open(f"{T}/viewer-{b}.toml") if l.startswith("allowed_listen")][0].split('"')[1]
+        time.sleep(1.0)
+        try:
+            socket.create_connection(("127.0.0.1", int(lp.split(":")[1])), timeout=1).close()
+            bad.append(f"a viewer with scopes {b} started")
+        except OSError: pass
 # what the viewer's manifest refuses, from inside its session
 def refused(form):   # an error result, not merely text containing "err" (a file's text can)
     r = subprocess.run([tr, "-p", port, "eval", vs, form], capture_output=True, text=True)
     out = r.stdout.strip()
     # an (err ...) value, or an evaluation that failed (a require that can't load exits non-zero)
     return out.startswith("(err") or out.startswith("error") or r.returncode != 0
-for what, form in (("signing", '(sign "a" "abc")'), ("making a key", '(key-new "z")'),
-                   ("dialing another port", f'(tcp-connect "127.0.0.1:{other}")'),
-                   ("reading the node's store", '(fs-read-text "field/node")'),
-                   ("reading another library file", '(fs-read-text "vendor/field/store.wisp")'),
-                   ("writing outside its state", '(fs-write "x.wisp" "x")'),
-                   ("loading code from outside its package", '(require store "vendor/field/store.wisp")')):
-    if not refused(form): bad.append(f"the viewer's session allows {what}: {ev(vs, form)[:100]}")
-if not ev(vs, f'(match (tcp-connect "127.0.0.1:{node}") ((ok c) "ok") ((err e) e))').strip('"') == "ok":
-    bad.append("the viewer can't dial its node")
+if mode == "package":
+    # the package is bundled against its manifest with no evaluate export: nothing can run code in
+    # it, and it imports only timer, filesystem and tcp (the build checks that, flake.nix)
+    r = subprocess.run([tr, "-p", port, "eval", vs, '(+ 1 2)'], capture_output=True, text=True)
+    if r.stdout.strip() == "3": bad.append("the package evaluates forms sent to it")
+else:
+    for what, form in (("signing", '(sign "a" "abc")'), ("making a key", '(key-new "z")'),
+                       ("dialing another port", f'(tcp-connect "127.0.0.1:{other}")'),
+                       ("reading the node's store", '(fs-read-text "field/node")'),
+                       ("reading another library file", '(fs-read-text "vendor/field/store.wisp")'),
+                       ("writing outside its state", '(fs-write "x.wisp" "x")'),
+                       ("loading code from outside its package", '(require store "vendor/field/store.wisp")')):
+        if not refused(form): bad.append(f"the viewer's session allows {what}: {ev(vs, form)[:100]}")
+    if not ev(vs, f'(match (tcp-connect "127.0.0.1:{node}") ((ok c) "ok") ((err e) e))').strip('"') == "ok":
+        bad.append("the viewer can't dial its node")
 for b in bad: print("FAIL", b)
 print("test-viewer:", "ok" if not bad else f"{len(bad)} failed")
 sys.exit(1 if bad else 0)

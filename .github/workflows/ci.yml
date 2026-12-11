@@ -1,0 +1,63 @@
+# field-view's CI, on every pull request and push to main: build the package with nix (the pinned
+# wisp, WISP and flake.nix) and check it is reproducible, then tests/test-viewer against that
+# package and against the viewer's sources (a session, viewer.toml.in), on a throwaway daemon.
+# pull_request only (never pull_request_target), a read-only token, actions pinned by commit.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: the pinned wisp is the one WISP names, and the flake's field is vendor/field's commit
+        run: |
+          grep -q "releases/download/$(tr -d '[:space:]' < WISP)/theater-repl-linux-x86_64" flake.nix
+          grep -q "github:colinrozzi/field/$(git -C vendor/field rev-parse HEAD)\"" flake.nix
+      - name: build, then build again and compare (nix --rebuild fails on any byte that differs)
+        run: |
+          nix build .#field-viewer -L
+          nix build .#field-viewer --rebuild
+          cat result/field-viewer.wasm.sha256
+          mkdir dist && cp result/* dist/
+      - name: package.sh in the dev shell gives the same bytes
+        run: |
+          nix develop -c ./package.sh "$RUNNER_TEMP/again" >/dev/null
+          cmp dist/field-viewer.wasm "$RUNNER_TEMP/again/field-viewer.wasm"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: field-viewer
+          path: dist/
+          if-no-files-found: error
+
+  tests:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [package, sources]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: field-viewer
+          path: dist
+      - name: test-viewer (${{ matrix.mode }})
+        run: |
+          if [ "${{ matrix.mode }}" = package ]; then export VIEWER_PACKAGE=$PWD/dist/field-viewer.wasm; fi
+          nix develop -c timeout 900 tests/test-viewer

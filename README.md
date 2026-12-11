@@ -6,28 +6,51 @@ at `/personal/f/<field>/...`. Experiment ticket 0266; milestone 1 is the sup fie
 `/personal/f/sup`.
 
 - `viewer.wisp`: the viewer (the read half of experiment's `site/live.wisp`). `GET <base>/live`
-  (SSE from a cursor) and `GET <base>/live/snapshot`; nothing else, no writes. It never sends an
-  event in `private/` or one whose text holds a CR, and serves at most 16 streams at once.
-- `serve-viewer.wisp`: the start file; `viewer.conf` beside it gives `listen`, `node`, `base`.
+  (SSE from a cursor) and `GET <base>/live/snapshot`, and its own page; nothing else, no writes.
+  It never sends an event in `private/` or one whose text holds a CR, and serves at most 16
+  streams at once.
+- `page.wisp`: the page (experiment 0348), for a node with no site of its own. `GET <base>/` (or
+  `<base>`) is the HTML, `<base>/app.js` and `<base>/app.css` its script and style. It reads the
+  snapshot, then follows the stream, and lists the events newest first. Event text is only ever
+  set as text, never markup, and every page response carries a CSP that loads nothing but its own
+  script, style and streams.
+- Scopes (experiment 0348): a viewer serves every scope its node shares (`*`), or only those
+  under its prefixes, matched on whole segments (`pub` passes `pub` and `pub/a`, never
+  `publicity`); a scope with an empty, `.` or `..` segment never passes. This is a second layer:
+  a host gives a public viewer a node listener that shares only the public scopes.
+- `serve-viewer.wisp`: the start file; `viewer.conf` beside it gives `listen`, `node`, `base`, and
+  optionally `scopes` (every scope without it).
 - `viewer.toml.in`: its manifest: tcp to its node and its own listen address only, no key (it
   cannot sign), no process, no runtime, reads its own files and writes only its own state.
 - `vendor/field`: the field library, pinned at v0.1.9 (b7aa4c8); the viewer uses `peer.wisp`.
 - `tests/test-viewer`: end to end on a throwaway daemon, including what the manifest refuses.
 
-### As one package (experiment 0290)
+### As one package (experiment 0290, 0348)
 
-The viewer can also run as a bundled package: one wasm with its code built in, and one manifest,
-with nothing of its code on disk.
+The viewer runs as a bundled package: one wasm with its code built in, and one manifest, with
+nothing of its code on disk.
 
-- `package.sh`: builds `dist/field-viewer.wasm` with `theater-repl bundle` (wisp v0.1.58+),
-  embedding `package-start.wisp`, `viewer.wisp` and the field library's `peer.wisp` and
-  `paths.wisp`. The package carries that theater-repl's interpreter.
-- `package-start.wisp`: its start file. `listen`, `node` and `base` come from the manifest's
-  `initial_state` args, checked (loopback addresses, a base that is a path) before it starts.
-- `viewer-package.toml.in`: its manifest, with the same grants as `viewer.toml.in`, except that
-  its filesystem holds only its state (`viewer/`, `viewer-snap/`).
-- `VIEWER_PACKAGE=dist/field-viewer.wasm tests/test-viewer` runs every check against the package
-  (needs a theater-repl where `new --manifest` passes the manifest's `initial_state`, wisp #172).
+- `package.sh`: builds `dist/field-viewer.wasm` with `theater-repl bundle --manifest
+  package/field-viewer.toml`, embedding `package-start.wisp`, `viewer.wisp`, `page.wisp` and the
+  field library's `peer.wisp` and `paths.wisp`. The package imports only what that manifest
+  grants and exports no evaluate. It carries that theater-repl's interpreter.
+- `package/field-viewer.toml`: the manifest template it is bundled against. A host writes its own
+  from it, with the same handler types (self, timer, filesystem, tcp) and its @NAMES@ filled in:
+  `@PACKAGE@`, `@ROOT@` (the filesystem root, `/` under colinrozzi/root), `@DIR@` (the state
+  directory under it, ending in `/`), `@PATH@` (the same, absolute, for the restrict),
+  `@LISTEN@`, `@NODE@`, `@BASE@` and `@SCOPES@`.
+- `package-start.wisp`: its start file. Its args are `listen` and `node` (`127.0.0.1:<port>`),
+  `base` (a path of plain characters, no trailing `/`), `dir` (relative, ending in `/`, or `.`)
+  and `scopes` (`*`, or prefixes `a,b/c`). Each is checked before it starts; a bad one stops the
+  start.
+- `VIEWER_PACKAGE=dist/field-viewer.wasm tests/test-viewer` runs every check against the package,
+  then a second viewer for some scopes, and starts that its bad args refuse.
 
-The login is not the viewer's: Caddy guards `<base>/live*` with forward_auth to the private
-site's `/personal/auth`, so the viewer never sees a cookie.
+**Releases** are built by nix (`flake.nix`) with the theater-repl `WISP` names (v0.1.88, by its
+published sha256) and the field library at vendor/field's commit. The same sources give the same
+bytes: CI builds twice and compares. A tag `vX.Y.Z` pushed by colinrozzi publishes
+`field-viewer.wasm`, its sha256 and `field-viewer.toml` (`.github/workflows/release.yml`).
+Anyone can rebuild one with `nix build github:colinrozzi/field-view/vX.Y.Z#field-viewer`.
+
+The login is not the viewer's: in front of it, Caddy (server3) or colinrozzi/front (server2)
+checks colin's login before a private viewer's routes, so the viewer never sees a cookie.
