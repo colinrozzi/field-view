@@ -19,22 +19,25 @@
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); O=$(free)
+T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
 cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"   # the test node's code
 if [ -n "${VIEWER_PACKAGE:-}" ]; then
   # the package: nothing of the viewer's on disk, its config in the manifest
-  # pkgman OUT LISTEN DIR SCOPES: the template filled in, state in <root>/DIR
+  # pkgman OUT LISTEN DIR SCOPES [BASE]: the template filled in, state in <root>/DIR
   pkgman() {
-    sed -e "s|@PACKAGE@|$(realpath "$VIEWER_PACKAGE")|" -e "s|@BASE@|/personal/f/test|" -e "s|@ROOT@|$T/root|" \
-        -e "s|@LISTEN@|127.0.0.1:$2|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@DIR@|$3/|" -e "s|@PATH@|/$3|" \
+    sed -e "s|@PACKAGE@|$(realpath "$VIEWER_PACKAGE")|" -e "s|@BASE@|${5:-/personal/f/test}|" -e "s|@STATE@|$T/root|" \
+        -e "s|@LISTEN@|127.0.0.1:$2|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@DIR@|$3|g" \
         -e "s|@SCOPES@|$4|" "$H/package/field-viewer.toml" > "$1"
     mkdir -p "$T/root/$3"
   }
   pkgman "$T/viewer.toml" "$V" all '*'
   # a second viewer serving some scopes only (experiment 0348), and starts its args refuse
   pkgman "$T/viewer-some.toml" "$V2" some 'x/one,pub/'
+  # base / (experiment 0348: server2's public viewer): the page at /, the stream at /live, state
+  # under a nested directory as under colinrozzi/root (var/lib/host/<name>)
+  pkgman "$T/viewer-top.toml" "$V3" var/lib/host/viewer-top '*' /
   pkgman "$T/viewer-bad1.toml" "$(free)" bad1 'x//y'
   pkgman "$T/viewer-bad2.toml" "$(free)" bad2 'x/..'
   pkgman "$T/viewer-bad3.toml" "$(free)" bad3 'x,'
@@ -53,9 +56,9 @@ K=$("$TR" -p "$P" new keys)
 # something else listening, for the viewer to fail to dial
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
 trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; [ -z "${KEEP:-}" ] || cp -r "$T" "$KEEP"; rm -rf "${T:?}"' EXIT
-python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" <<'PY'
-import hashlib, socket, subprocess, sys, time
-tr, port, keys, node, view, other, T, mode, view2 = sys.argv[1:]
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" <<'PY'
+import hashlib, os, socket, subprocess, sys, time
+tr, port, keys, node, view, other, T, mode, view2, view3 = sys.argv[1:]
 bad = []
 def ev(sess, form):
     return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
@@ -177,6 +180,23 @@ if mode == "package":
     c.close()
     if e6.encode() not in got: bad.append("a new x/one event didn't reach the scoped stream")
     if e7.encode() in got or some["publicity"].encode() in got: bad.append("the scoped stream carried a scope it doesn't serve")
+    # base "/": / is the page, /live/snapshot and /live the data; //live and others are refused
+    subprocess.run([tr, "-p", port, "new", "viewer-top", "--manifest", f"{T}/viewer-top.toml"], capture_output=True, text=True)
+    for i in range(40):
+        try: socket.create_connection(("127.0.0.1", int(view3)), timeout=1).close(); break
+        except OSError: time.sleep(0.25)
+    time.sleep(2.0)
+    r = http("GET", "/", read=1.0, at=view3)
+    if "200" not in status(r) or "text/html" not in r.split("\r\n\r\n", 1)[0]: bad.append(f"base /: GET / is {status(r) or 'no answer'}")
+    if "200" not in status(http("GET", "/app.js", read=1.0, at=view3)): bad.append("base /: GET /app.js isn't 200")
+    snap3 = http("GET", "/live/snapshot", read=2.0, at=view3)
+    if "200" not in status(snap3) or e1 not in snap3: bad.append(f"base /: the snapshot at /live/snapshot: {status(snap3)}")
+    r = http("GET", "/live?after=-", read=1.5, at=view3)
+    if "text/event-stream" not in r: bad.append(f"base /: /live isn't a stream: {status(r)}")
+    for t in ("//live", "//live/snapshot", "/personal/f/test/live", "/x", "//"):
+        s3 = status(http("GET", t, read=0.8, at=view3))
+        if "404" not in s3: bad.append(f"base /: GET {t}: {s3 or 'no answer'}, wanted 404")
+    if not os.path.isfile(f"{T}/root/var/lib/host/viewer-top/viewer/state/base"): bad.append("base /: its state isn't under its dir")
     # a malformed scopes arg stops the start: nothing listens
     for b in ("bad1", "bad2", "bad3"):
         subprocess.run([tr, "-p", port, "new", f"viewer-{b}", "--manifest", f"{T}/viewer-{b}.toml"], capture_output=True, text=True)

@@ -1,7 +1,8 @@
 ; package-start.wisp — the viewer's start file when it runs as a bundled package (experiment
 ; 0290): viewer.wisp and the field library are built into the package (package.sh), so nothing
 ; is read from disk but the viewer's own state. Its config comes from the manifest's initial_state,
-; not viewer.conf: listen and node (127.0.0.1:<port>), base (the page's path), dir (its state's
+; not viewer.conf: listen and node (127.0.0.1:<port>), base (the page's path: "/", or a path not
+; ending in /), dir (its state's
 ; directory under its filesystem root, ending in /, or "." for the root itself) and scopes ("*",
 ; or the scope prefixes it serves, a,b/c; experiment 0348). A missing or malformed arg stops the
 ; start file, so the viewer never runs half-configured.
@@ -31,7 +32,7 @@
       (if (or (and (< 47 c) (< c 58)) (or (and (< 96 c) (< c 123)) (or (and (< 64 c) (< c 91)) (or (= c 47) (or (= c 45) (or (= c 95) (= c 46)))))))
         (path-chars s (+ i 1)) 0)))))
 (if (= (path-chars base 0) 0) (error "arg base: letters, digits and / - _ . only") 0)
-(if (string=? (substring base (- (string-len base) 1) (string-len base)) "/") (error "arg base must not end with /") 0)
+(if (and (< 1 (string-len base)) (string=? (substring base (- (string-len base) 1) (string-len base)) "/")) (error "arg base: / or a path not ending in /") 0)
 ; dir: "." or a relative path ending in /, plain characters
 (if (string=? dir ".") 0
   (if (or (= (path-chars dir 0) 0) (or (string=? (substring dir 0 1) "/") (not-slash-end dir))) (error "arg dir: . or a relative path ending in /") 0))

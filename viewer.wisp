@@ -13,7 +13,8 @@
 ;   GET <base>/app.js, <base>/app.css  snapshot, then the stream, and lists the events
 ;
 ; Anything else (another path, any method but GET) is refused. <base> is the page's path for
-; this field, e.g. /personal/f/sup; the node is its address, e.g. 127.0.0.1:7820.
+; this field, e.g. /personal/f/sup, or "/" (the page at /, the stream at /live); the node is its
+; address, e.g. 127.0.0.1:7820.
 ;
 ; Scopes (experiment 0348): a viewer serves every scope the node shares ("*"), or only the scopes
 ; under its prefixes, on whole segments ("pub" passes pub and pub/a, never publicity), and never
@@ -447,7 +448,8 @@
       (f-mkdir "viewer")
       (f-mkdir "viewer/state")
       (f-write CONF-NODE node)
-      (f-write CONF-BASE base)
+      ; "/" is kept as "", so its paths join to /live, /live/snapshot and / (never //live)
+      (f-write CONF-BASE (if (string=? base "/") "" base))
       (read-deadline)
       (send-deadline)
       (forget-all (clients))

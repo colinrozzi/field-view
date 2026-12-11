@@ -36,15 +36,18 @@ nothing of its code on disk.
   grants and exports no evaluate. It carries that theater-repl's interpreter.
 - `package/field-viewer.toml`: the manifest template it is bundled against. A host writes its own
   from it, with the same handler types (self, timer, filesystem, tcp) and its @NAMES@ filled in:
-  `@PACKAGE@`, `@ROOT@` (the filesystem root, `/` under colinrozzi/root), `@DIR@` (the state
-  directory under it, ending in `/`), `@PATH@` (the same, absolute, for the restrict),
-  `@LISTEN@`, `@NODE@`, `@BASE@` and `@SCOPES@`.
+  `@PACKAGE@`, `@STATE@` (the filesystem root, `/` under colinrozzi/root, as field-node's),
+  `@DIR@` (the state directory under it, no leading or trailing `/`, e.g.
+  `var/lib/host/viewer-public`; the restrict allows `/<dir>` alone), `@LISTEN@`, `@NODE@`,
+  `@BASE@` and `@SCOPES@`.
 - `package-start.wisp`: its start file. Its args are `listen` and `node` (`127.0.0.1:<port>`),
-  `base` (a path of plain characters, no trailing `/`), `dir` (relative, ending in `/`, or `.`)
+  `base` (`/`, or a path of plain characters not ending in `/`; with `/` the page is at `/` and
+  the data at `/live` and `/live/snapshot`), `dir` (relative, ending in `/`, or `.`)
   and `scopes` (`*`, or prefixes `a,b/c`). Each is checked before it starts; a bad one stops the
   start.
 - `VIEWER_PACKAGE=dist/field-viewer.wasm tests/test-viewer` runs every check against the package,
-  then a second viewer for some scopes, and starts that its bad args refuse.
+  then a second viewer for some scopes, one with base `/` and its state nested as under
+  colinrozzi/root, and starts that its bad args refuse.
 
 **Releases** are built by nix (`flake.nix`) with the theater-repl `WISP` names (v0.1.88, by its
 published sha256) and the field library at vendor/field's commit. The same sources give the same

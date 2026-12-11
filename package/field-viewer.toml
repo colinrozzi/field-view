@@ -4,14 +4,15 @@
 # the spawn), every grant stated, the @NAMES@ filled in.
 #
 #   @PACKAGE@  where the host put field-viewer.wasm
-#   @ROOT@     the filesystem handler's root: the spawner's own ("/" under colinrozzi/root)
-#   @DIR@      the viewer's state directory under it, no leading /, ending in / (or "." for
-#              @ROOT@ itself): it writes <dir>viewer/ and <dir>viewer-snap/ only
-#   @PATH@     that directory as an absolute path, for the filesystem restrict
+#   @STATE@    the filesystem handler's root: the spawner's own ("/" under colinrozzi/root)
+#   @DIR@      the viewer's state directory under it, no leading or trailing / (under
+#              colinrozzi/root "var/lib/host/<name>"): it writes <dir>/viewer/ and
+#              <dir>/viewer-snap/ only, and its restrict allows /<dir> alone
 #   @LISTEN@   where it serves, 127.0.0.1:<port> (the front's route to it)
 #   @NODE@     the node listener it reads, 127.0.0.1:<port> (a read-only one: field-node's public
 #              or private reader)
-#   @BASE@     the page's path, e.g. /f/public (no trailing /)
+#   @BASE@     the page's path: "/" (the page at /, its data at /live), or e.g. /personal (no
+#              trailing /)
 #   @SCOPES@   * for every scope the node shares, or the scope prefixes it serves, a,b/c
 #
 # Its grants: self (its own id); tcp listen on its own address and connect to its node only, no TLS; a timer; its own
@@ -19,7 +20,7 @@
 name = "field-viewer"
 version = "0.1.0"
 package = "@PACKAGE@"
-initial_state = "start package-start.wisp\narg listen @LISTEN@\narg node @NODE@\narg base @BASE@\narg dir @DIR@\narg scopes @SCOPES@"
+initial_state = "start package-start.wisp\narg listen @LISTEN@\narg node @NODE@\narg base @BASE@\narg dir @DIR@/\narg scopes @SCOPES@"
 
 # its own id: the start file needs it (without it the start traps after tcp-listen, v0.1.88)
 [[handler]]
@@ -30,7 +31,7 @@ type = "timer"
 
 [[handler]]
 type = "filesystem"
-path = "@ROOT@"
+path = "@STATE@"
 
 [[handler]]
 type = "tcp"
@@ -44,8 +45,8 @@ type = "restrict"
 read = true
 write = true
 execute = false
-allowed_paths = ["@PATH@"]
-write_paths = ["@PATH@"]
+allowed_paths = ["/@DIR@"]
+write_paths = ["/@DIR@"]
 
 [permission_policy.runtime]
 type = "disallow"
