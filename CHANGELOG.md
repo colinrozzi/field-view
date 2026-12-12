@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (experiment 0350)
+
+- Stream v1 (`docs/STREAM.md`): the stream and the snapshot start with `event: hello` /
+  `data: stream 1`.
+- A stream from a cursor the node answers `unknown cursor` (field-node, e.g. server2's read doors)
+  is sent `event: reset` and closed, so the page starts over instead of waiting for good. Not
+  asked with `get`, which a read door answers as missing for a seen event outside its scopes.
+
 ## v0.1.0 (experiment 0348)
 
 The first release, for server2's web node (colinrozzi/host).

@@ -12,6 +12,10 @@
 ;   GET <base>, <base>/                the page (page.wisp, experiment 0348): reads the
 ;   GET <base>/app.js, <base>/app.css  snapshot, then the stream, and lists the events
 ;
+; The stream and the snapshot are stream v1 (docs/STREAM.md, experiment 0350): each starts with
+; a hello naming it, and a stream from a cursor the node doesn't know (field-node's "unknown
+; cursor") is sent a reset and closed, so the page starts over instead of waiting for good.
+;
 ; Anything else (another path, any method but GET) is refused. <base> is the page's path for
 ; this field, e.g. /personal/f/sup, or "/" (the page at /, the stream at /live); the node is its
 ; address, e.g. 127.0.0.1:7820.
@@ -126,6 +130,8 @@
       (f-delete (path cid))
       (tcp-close cid)
       "page")))
+  ; stream v1's first event (docs/STREAM.md 2.1), in every stream and snapshot
+  (define HELLO "event: hello\ndata: stream 1\n\n")
   (define refuse (lambda (cid status)
     (begin
       (tcp-send cid (string-append "HTTP/1.1 " status "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"))
@@ -152,7 +158,7 @@
             (begin
               (tcp-send cid (string-append
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
-                "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n: hello\n\n"))
+                "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n: hello\n\n" HELLO))
               (f-write (path cid) (string-append "at " from))
               (set-interval "catchup" 20)
               "streaming"))))))))))))))
@@ -233,10 +239,22 @@
           (f-delete (path cid))
           0)))))
 
+  ; a cursor the node doesn't know (field-node answers "unknown cursor": its store was started anew,
+  ; or the page kept another field's): the page is told to start over (STREAM.md 2.4), and the
+  ; stream ends. Not asked with get: a read door answers a seen event outside its scopes as
+  ; missing, so every cursor would look unknown there. A node of the field library before
+  ; field-node answers such a cursor as caught up, and gets no reset.
+  (define reset-page (lambda (cid)
+    (begin
+      (page-send cid "event: reset\ndata: -\n\n" "reset")
+      (f-delete (path cid))
+      (tcp-close cid)
+      "reset")))
+
   ; send cid what the node has after its cursor, up to n pages -> "more", "done" or "dropped"
   (define pump (lambda (cid node after n)
     (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
-      (if (= (list-get f 0) 0) "done"
+      (if (= (list-get f 0) 0) (if (string=? (list-get f 1) "unknown cursor") (reset-page cid) "done")
         (let (p (list-get f 1))
           (let (j (string-index p b-nl 0))
             (let (head (split-from (substring p 0 j) b-space 0 (list)))
@@ -303,7 +321,7 @@
   ; the response ends when the connection closes.
   (define begin-snapshot (lambda (cid)
     (begin
-      (tcp-send cid "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+      (tcp-send cid (string-append "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n" HELLO))
       (f-write (path cid) "snap 0")
       (set-interval "snapout" 20)
       "snapshot")))

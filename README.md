@@ -9,6 +9,9 @@ at `/personal/f/<field>/...`. Experiment ticket 0266; milestone 1 is the sup fie
   (SSE from a cursor) and `GET <base>/live/snapshot`, and its own page; nothing else, no writes.
   It never sends an event in `private/` or one whose text holds a CR, and serves at most 16
   streams at once.
+- `docs/STREAM.md`: stream v1, the contract between a viewer and the pages that read it (experiment
+  0350): `hello` first, `ev`, `at`, and `reset` for a cursor the node doesn't know. The pages
+  themselves, the tree first, are colinrozzi/tree-view's.
 - `page.wisp`: the page (experiment 0348), for a node with no site of its own. `GET <base>/` (or
   `<base>`) is the HTML, `<base>/app.js` and `<base>/app.css` its script and style. It reads the
   snapshot, then follows the stream, and lists the events newest first. Event text is only ever
