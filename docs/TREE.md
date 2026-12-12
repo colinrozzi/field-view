@@ -313,22 +313,51 @@ The `from` header is a claim. The author key, which signed the event, is a fact.
 `from` against the key only in the scopes whose rules say `id` (SPEC-id 3), and the page doesn't
 know the node's rules.
 
-So the page builds the identities itself:
+So the page builds the identities itself, applying SPEC-id section 1 in full, from a root it is
+given, never one read from the field (lux). The node doesn't stop a bad `id.key` from being
+admitted. Since 0276 it keeps only which events are valid. So a reader that took every `id.key`
+at its word would let anyone who could admit one into `id/colin` show as colin.
 
-- From the `id.key` and `id.retire` events in `id/<name>` (SPEC-id 2, which says readers MAY do
-  this), it builds key → name.
-- It shows `from` as a name only when the author key is a current key of that name.
-- Otherwise it shows "claims <from>", plus the signer's name if the key belongs to someone.
+**The trust root is pinned in config.** The viewer gets two args from host, never from the field:
+
+- `registrars`: the registrar keys (SPEC-id 1, rule 1).
+- `pinned`: `<name> <key>,…`, the current keys of the protected names: colin, tova, the
+  `runner.*` names, github, actions, checks. These change only through colin's phone approval
+  (0195).
+
+The viewer serves both to the page as `<base>/tree/trust`: plain text, one `registrar <key>` or
+`pinned <name> <key>` per line. When host moves a pin, it deploys a new manifest.
+
+**The reader** applies `id.key` and `id.retire` events in admission order (the stream's order,
+SPEC-id 2), never by `time`:
+
+- A name's first key counts only when a registrar signed it.
+- After that, an add or a retire counts only when a current key of that name, or a registrar,
+  signed it.
+- A retired key never comes back.
+- The last key can't be retired.
+- A pinned name's keys are exactly its pinned keys. Its `id/` events are ignored, so a protected
+  name can't gain a key in the field without a new pin from host.
+
+**What a card shows:**
+
+- `from` as a name only when the author key is a current key of that name (or a key retired by an
+  `id.retire` whose time is later than the event's, as the node's own rule).
+- Otherwise "claims <from>", plus the signer's name if its key belongs to someone.
 
 This replaces the desktop's two scope regexes with the field's own identities. It also fixes the
 desktop's canvas cards, which print the raw `from` with no "claims".
+
+**On the public viewer**, the public scopes don't include `id/`, so every card there shows
+"claims". That's correct. Adding `id/` to the public scopes to change it is colin's call, not
+this design's.
 
 ### 5.4 Refs, read-only
 
 A ref is a `ref.set` event in `ref/<owner>` with `name` and `target` headers. Per (owner, name),
 the newest admitted one wins, and a target of `-` deletes the ref. A ref owned by someone other
-than `shared` counts only when its author is a current key of that owner (5.3). The desktop
-checks only the `from` header here (session.js:164-179).
+than `shared` counts only when its author is a current key of that owner, by the same reader as
+5.3, pins included. The desktop checks only the `from` header here (session.js:164-179).
 
 The page shows refs in two places:
 
@@ -342,6 +371,10 @@ name, never from other text in it.
 
 Each card's open panel has the event's address on server2: `/personal/tree/<id>` (anchored there)
 and `/personal/tree/<anchor>#<id>` (this tree, at it).
+
+**Every href is built from a 64-hex id the page has checked with a regex**, never from event
+text: card links, re-anchor links, parents and children, ref targets (lux). A ref whose target
+isn't 64 hex is shown but not linked.
 
 `/personal/thread/<id>` is kept free for a thread view if one is built later. Until then the
 tree's thread mode is the thread. On the desktop the same paths exist, so a link copied from
@@ -423,7 +456,9 @@ it holds.
 - **Writes.** On the desktop, writing is `POST <base>/live/send` and `/upload`. That is a
   different door (section 8), not part of reading.
 - **Blobs** (`/live/blob/<sha256>`, desktop only). The tree shows no images in v1. A blob read is
-  a later addition to the spec (v1 stays v1; `hello` would add a word: `stream 1 blob`).
+  a later addition to the spec (v1 stays v1; `hello` would add a word: `stream 1 blob`). When
+  added, a blob is served with `X-Content-Type-Options: nosniff` and `Content-Disposition:
+  attachment`, never inline as HTML or SVG (lux).
 - **Windowed reads** ("the 400 events around X"). This would let a phone skip the 30 MB snapshot,
   but it needs a child index on the server: the node has none, and building one in a Wisp actor
   costs about 270× the data in memory (SPEC-node). Not now. Section 6.4 is the answer for now.
@@ -591,8 +626,8 @@ and the tree is useful read-only.
 
 | what | how |
 |---|---|
-| the pure modules (`event`, `graph`, `ids`, `machines`, `window`, `layout`) | `node --test` on small fields built in the test. Cases from the desktop's history: a late cause (the bug in 2.1), a sequence parent (0344), `main` (0233), a machine nesting three deep (0223), a fold on the path, a retired key, a ref from a non-owner, an event with a missing parent. Layout: no two cards overlap, the anchor is at x 0, a new event doesn't move existing cards |
-| the viewer's routes and stream v1 | `tests/test-viewer` grows: `hello` first, `reset` on an unknown cursor (on a read door and on the node's own door), the tree's routes and headers, a path not on the asset list → 404, `assets.wisp` matches `web/` |
+| the pure modules (`event`, `graph`, `ids`, `machines`, `window`, `layout`) | `node --test` on small fields built in the test. Cases from the desktop's history: a late cause (the bug in 2.1), a sequence parent (0344), `main` (0233), a machine nesting three deep (0223), a fold on the path, a ref from a non-owner, an event with a missing parent. Identities (lux), each of which must show "claims", never the name: a first key from a non-registrar, a key added by a stranger, a retired key added again, the last key retired, a pinned name given a new key in `id/`. An href from a non-hex target is never built. Layout: no two cards overlap, the anchor is at x 0, a new event doesn't move existing cards |
+| the viewer's routes and stream v1 | `tests/test-viewer` grows: `<base>/tree/trust` is exactly the `registrars` and `pinned` args, and start refuses a malformed one; `hello` first, `reset` on an unknown cursor (on a read door and on the node's own door), the tree's routes and headers, a path not on the asset list → 404, `assets.wisp` matches `web/` |
 | the page in a browser | one end-to-end script (Python and Playwright, as experiment's `check-sessions`; Chromium and WebKit, desktop and phone sizes): a throwaway node and viewer with a generated field; load `/tree/<id>`; anchor, click (the layout doesn't move), open, fold, thread mode, a live event arriving, a `reset`, and nothing in the console |
 | performance | on a generated field of about 40,000 events with a 1,500-message thread (as `check-sessions`): cold build from the cache under 1 s, window and layout under 30 ms, a live event under 20 ms |
 
@@ -610,7 +645,8 @@ As for v0.1.0 (0348):
    template. The tree adds no new pins: its files are in the package.
 3. A colinrozzi/host PR moves the pin (URL and sha256 in flake.nix) for `viewer-private`. Its VM
    test grows a check that `/personal/tree` is served behind the login. lux reviews; tova merges
-   and deploys (`bin/deploy`).
+   and deploys (`bin/deploy`). The same PR sets `viewer-private`'s `registrars` and `pinned`
+   args; lux checks them against the keys colin's phone approved.
 
 The tree goes only to `viewer-private` (`/personal`). The public viewer (`/`) could serve it too,
 since it is the same package. Whether it should is colin's call, not this ticket's; by default
@@ -621,7 +657,8 @@ it's the same package, and the route is there.
 After this document is approved, each step is a PR with its tests.
 
 1. **Stream v1 in the viewer.** `docs/STREAM.md`; `hello`; `reset` on an unknown cursor;
-   generated `assets.wisp`; the tree's routes, serving a placeholder page. test-viewer covers all
+   generated `assets.wisp`; the tree's routes, serving a placeholder page; the `registrars` and
+   `pinned` args and `<base>/tree/trust`. test-viewer covers all
    of it.
 2. **The model.** `event.js`, `graph.js`, `ids.js`, `machines.js`, `window.js`, with node tests.
 3. **The layout.** `layout.js` (grow and thread), with node tests.
@@ -639,6 +676,7 @@ For colin and lux:
    change in how it feels.
 2. **The generic claims card first, readers later** (5.2). Until the ticket reader lands, a
    ticket's card lists its steps' claims rather than its counted status.
-3. **The public viewer**: serve the tree at `/` too (section 11)?
+3. **The public viewer**: serve the tree at `/` too (section 11)? lux: fine, and every card there
+   reads "claims", since `id/` isn't public (5.3).
 4. **`hello` and `reset` in live.wisp** (6.5): a small experiment PR, separate from this ticket?
 5. **Snapshot compression on server2** (6.4): in the front (hale) or in the viewer?
