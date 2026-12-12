@@ -14,21 +14,23 @@
 # config come from the manifest (experiment 0290), and it evaluates nothing sent to it. Then a
 # second viewer with arg scopes serves only those scopes, on whole segments, and malformed scopes
 # stop the start (experiment 0348).
+# Stream v1 (experiment 0350, docs/STREAM.md): the snapshot and the stream start with a hello; with
+# a package, a stream from a cursor field-node calls unknown (a fake node here) gets a reset.
 #   tests/test-viewer     (THEATER_REPL: a theater-repl with relative requires, wisp #157;
 #                          for VIEWER_PACKAGE, bundle --manifest, wisp v0.1.88 as pinned in WISP)
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free)
+T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free); F=$(free); V4=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
 cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"   # the test node's code
 if [ -n "${VIEWER_PACKAGE:-}" ]; then
   # the package: nothing of the viewer's on disk, its config in the manifest
-  # pkgman OUT LISTEN DIR SCOPES [BASE]: the template filled in, state in <root>/DIR
+  # pkgman OUT LISTEN DIR SCOPES [BASE [NODE]]: the template filled in, state in <root>/DIR
   pkgman() {
     sed -e "s|@PACKAGE@|$(realpath "$VIEWER_PACKAGE")|" -e "s|@BASE@|${5:-/personal/f/test}|" -e "s|@STATE@|$T/root|" \
-        -e "s|@LISTEN@|127.0.0.1:$2|" -e "s|@NODE@|127.0.0.1:$N|" -e "s|@DIR@|$3|g" \
+        -e "s|@LISTEN@|127.0.0.1:$2|" -e "s|@NODE@|127.0.0.1:${6:-$N}|" -e "s|@DIR@|$3|g" \
         -e "s|@SCOPES@|$4|" "$H/package/field-viewer.toml" > "$1"
     mkdir -p "$T/root/$3"
   }
@@ -41,6 +43,8 @@ if [ -n "${VIEWER_PACKAGE:-}" ]; then
   pkgman "$T/viewer-bad1.toml" "$(free)" bad1 'x//y'
   pkgman "$T/viewer-bad2.toml" "$(free)" bad2 'x/..'
   pkgman "$T/viewer-bad3.toml" "$(free)" bad3 'x,'
+  # a viewer reading a fake field-node, for reset
+  pkgman "$T/viewer-fake.toml" "$V4" fake '*' /personal/f/test "$F"
 else
   cp "$H"/viewer.wisp "$H"/page.wisp "$H"/serve-viewer.wisp "$T/root/"
   printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
@@ -56,9 +60,9 @@ K=$("$TR" -p "$P" new keys)
 # something else listening, for the viewer to fail to dial
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
 trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; [ -z "${KEEP:-}" ] || cp -r "$T" "$KEEP"; rm -rf "${T:?}"' EXIT
-python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" <<'PY'
-import hashlib, os, socket, subprocess, sys, time
-tr, port, keys, node, view, other, T, mode, view2, view3 = sys.argv[1:]
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" "$F" "$V4" <<'PY'
+import hashlib, os, socket, subprocess, sys, threading, time
+tr, port, keys, node, view, other, T, mode, view2, view3, fake, view4 = sys.argv[1:]
 bad = []
 def ev(sess, form):
     return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
@@ -107,6 +111,7 @@ if e1 not in snap or e3 not in snap: bad.append("the snapshot lacks the node's e
 if e2 in snap or "a secret" in snap: bad.append("the snapshot carries a private/ event")
 if "event: at" not in snap: bad.append("the snapshot doesn't end with an 'at'")
 if "data: line two" not in snap: bad.append("a two-line event's lines aren't each a data line")
+if not snap.split("\r\n\r\n", 1)[-1].startswith("event: hello\ndata: stream 1\n\n"): bad.append("the snapshot doesn't start with a hello")
 # a new event reaches an open stream
 c = socket.create_connection(("127.0.0.1", int(view)), timeout=5)
 c.sendall(b"GET /personal/f/test/live?after=- HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -119,6 +124,7 @@ while time.time() < end and e4.encode() not in got:
     except socket.timeout: pass
 c.close(); g = got.decode(errors="replace")
 if "text/event-stream" not in g: bad.append(f"the stream's head: {g[:120]!r}")
+if "event: hello\ndata: stream 1\n\n" not in g.split("event: ev", 1)[0]: bad.append("the stream doesn't start with a hello")
 if e4 not in g: bad.append("a new event didn't reach the open stream")
 if e5 in g or "another secret" in g: bad.append("the stream carried a private/ event")
 # refusals
@@ -197,6 +203,37 @@ if mode == "package":
         s3 = status(http("GET", t, read=0.8, at=view3))
         if "404" not in s3: bad.append(f"base /: GET {t}: {s3 or 'no answer'}, wanted 404")
     if not os.path.isfile(f"{T}/root/var/lib/host/viewer-top/viewer/state/base"): bad.append("base /: its state isn't under its dir")
+    # reset (STREAM.md 2.4): a fake field-node that knows no cursor but "-"; a stream from any other
+    # gets a reset and is closed, and one from the start doesn't
+    def fake_node():
+        srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", int(fake))); srv.listen(16)
+        def serve(c):
+            buf = b""
+            try:
+                while True:
+                    d = c.recv(4096)
+                    if not d: return
+                    buf += d
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line == b"pull -": c.sendall(b"ok 4\n- 0\n")
+                        elif line.startswith(b"pull "): c.sendall(b"err 14\nunknown cursor")
+            except OSError: return
+        while True:
+            c, _ = srv.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+    threading.Thread(target=fake_node, daemon=True).start()
+    time.sleep(0.3)
+    subprocess.run([tr, "-p", port, "new", "viewer-fake", "--manifest", f"{T}/viewer-fake.toml"], capture_output=True, text=True)
+    for i in range(40):
+        try: socket.create_connection(("127.0.0.1", int(view4)), timeout=1).close(); break
+        except OSError: time.sleep(0.25)
+    time.sleep(1.0)
+    r = http("GET", "/personal/f/test/live?after=" + "4" * 64, read=2.5, at=view4)
+    if "event: reset\ndata: -\n\n" not in r: bad.append(f"an unknown cursor didn't get a reset: {r[-200:]!r}")
+    r = http("GET", "/personal/f/test/live?after=-", read=1.5, at=view4)
+    if "event: reset" in r: bad.append("a stream from the start got a reset")
+    if "event: hello" not in r: bad.append(f"the fake node's stream has no hello: {r[-200:]!r}")
     # a malformed scopes arg stops the start: nothing listens
     for b in ("bad1", "bad2", "bad3"):
         subprocess.run([tr, "-p", port, "new", f"viewer-{b}", "--manifest", f"{T}/viewer-{b}.toml"], capture_output=True, text=True)
