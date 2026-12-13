@@ -274,13 +274,22 @@
           ((none) (begin (map-set! (vector-ref ISSUED 0) c 1) (vector-set! ISSUED 1 (+ 1 (vector-ref ISSUED 1))))))))))
   (define issued? (lambda (c) (match (map-get (vector-ref ISSUED 0) c) ((some x) 1) ((none) 0))))
   (define REFUSED-FILE "viewer/state/node-refused")
+  ; at most one line a minute, with how many refusals it held back since the last (lux: a page or
+  ; anyone asking pull again and again with such a cursor must not make a write per request)
+  (define REFUSED-AT (vector 0 0))   ; 0 the unix second of the last line, 1 refusals held back since
   (define refused (lambda (what c)
-    (begin
-      (match (f-read-text REFUSED-FILE)
-        ((ok t) (if (< DROPS-MAX (string-len t)) (begin (f-delete (string-append REFUSED-FILE ".old")) (f-rename REFUSED-FILE (string-append REFUSED-FILE ".old"))) 0))
-        ((err x) 0))
-      (f-append REFUSED-FILE (string-append (num->str (s32 (/ (now) 1000u64))) " " what " " c "\n"))
-      "refused")))
+    (let (t (s32 (/ (now) 1000u64)))
+      (if (< (- t (vector-ref REFUSED-AT 0)) 60)
+        (begin (vector-set! REFUSED-AT 1 (+ 1 (vector-ref REFUSED-AT 1))) "refused")
+        (begin
+          (match (f-read-text REFUSED-FILE)
+            ((ok x) (if (< DROPS-MAX (string-len x)) (begin (f-delete (string-append REFUSED-FILE ".old")) (f-rename REFUSED-FILE (string-append REFUSED-FILE ".old"))) 0))
+            ((err x) 0))
+          (f-append REFUSED-FILE (string-append (num->str t) " " what " " c
+            (if (< 0 (vector-ref REFUSED-AT 1)) (string-append " (and " (num->str (vector-ref REFUSED-AT 1)) " more held back)") "") "\n"))
+          (vector-set! REFUSED-AT 0 t)
+          (vector-set! REFUSED-AT 1 0)
+          "refused")))))
   (define reset-page (lambda (cid)
     (begin
       (page-send cid "event: reset\ndata: -\n\n" "reset")
