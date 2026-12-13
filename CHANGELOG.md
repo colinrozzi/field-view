@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (experiment 0350)
+## v0.1.2 (2026-12-13, experiment 0350)
 
 - `pull` (STREAM.md 2.6): `GET <base>/live/pull?after=<cursor|->&pages=<1..16>` answers the node's
   pull replies in its own framing (`ok <n>` and the payload), filtered as the stream is and framed
