@@ -100,6 +100,50 @@ The server sends `reset` and closes the stream. The page forgets everything it k
 A comment line, `: ping`, then a blank line, at least every 25 seconds on an open stream.
 Proxies in front (Caddy, colinrozzi/front, which closes after 120 s with no data) see traffic.
 
+## 2.6 `records`: catching up in bulk (the word `records`)
+
+A server whose `hello` says `stream 1 records` also answers:
+
+```
+GET <base>/live/records?after=<cursor>
+```
+
+It returns the events after the cursor in the node's own record format, page after page, which the
+server copies almost as the node sends them. Per event it does no work, so a page catches up a big
+field at the speed of the node and the network, not of the server (server2's 132,000 events, 12-13).
+
+**The response:**
+- `200`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Cache-Control:
+  no-store` and the same CSP as the page's. It is never served as anything a browser renders: the
+  records are raw event files, and anyone can write an event's body (lux).
+- The cursor is checked as for the stream (1). A cursor the node doesn't know is answered
+  `409`, and the page starts over as for `reset` (2.4).
+- The body is pages, until the server has sent what the node had when the request came in, then the
+  response ends. Each page:
+
+```
+page <cursor> <more> <n>\n
+<id> <scope> <kind> <len>\n<len bytes: the event's file>      (n times)
+```
+
+`<cursor>` is the seen-chain cursor after the page's last event, `<more>` 1 while the node has more.
+The record header is the node's pull record header (SPEC-node 8.5), and the file is the same file
+`ev` carries.
+
+**What the server sends** is what the stream would send: the node's read door filters by scope, as
+it does for the stream, and the server still never sends an event in `private/` or one outside its
+scopes. No filtering moves from the door to the server (lux). A CR in a file doesn't matter here,
+since nothing is framed by lines.
+
+**How the page reads it** (lux): by length, with bounds. A record header must be exactly
+`<64 hex> <scope> <kind> <len>`, with `<len>` at most 1 MiB, and a page header exactly
+`page <cursor|-> <0|1> <n>`, with n at most 4096. On anything else the page stops reading, keeps
+what it parsed up to the last whole page, and falls back to the stream from that page's cursor. It
+never scans for the next header or trusts a length it hasn't checked.
+
+**Then** the page opens the stream (1) from the last page's cursor for what is new. A page that
+gets no `records` in `hello` reads the snapshot as before.
+
 ## 3. Order and repeats
 
 - **Order.** Events come in the node's seen order, which is the order it admitted them, never by
@@ -115,5 +159,6 @@ Proxies in front (Caddy, colinrozzi/front, which closes after 120 s with no data
   that is live.wisp's `POST <base>/live/send` and `/upload`, which aren't part of this spec.
 - **Blobs.** A later word in `hello`. When it comes, a blob is served with `nosniff` and as an
   attachment, never inline as HTML or SVG.
+- **Bulk catch-up without SSE framing** is in v1 as an optional word, `records` (2.6).
 - **Windowed reads.** No "the events around X". A page keeps what it has read, in IndexedDB, and
   streams from its cursor (tree-view's TREE.md 6.4).
