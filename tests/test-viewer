@@ -21,7 +21,7 @@
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free); F=$(free); V4=$(free); V5=$(free)
+T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free); F=$(free); V4=$(free); V5=$(free); F2=$(free); V6=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
 cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"   # the test node's code
@@ -47,6 +47,8 @@ if [ -n "${VIEWER_PACKAGE:-}" ]; then
   pkgman "$T/viewer-fake.toml" "$V4" fake '*' /personal/f/test "$F"
   # the snapshot kept across a restart, and started anew under other scopes (experiment 0350)
   pkgman "$T/viewer-keep.toml" "$V5" keep '*'
+  # a node that refuses the cursor it just handed out (server2, 12-13): no loop (experiment 0350)
+  pkgman "$T/viewer-self.toml" "$V6" self '*' /personal/f/test "$F2"
   pkgman "$T/viewer-keep-x.toml" "$V5" keep 'x/one'
 else
   cp "$H"/viewer.wisp "$H"/page.wisp "$H"/serve-viewer.wisp "$T/root/"
@@ -63,9 +65,9 @@ K=$("$TR" -p "$P" new keys)
 # something else listening, for the viewer to fail to dial
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
 trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; [ -z "${KEEP:-}" ] || cp -r "$T" "$KEEP"; rm -rf "${T:?}"' EXIT
-python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" "$F" "$V4" "$V5" <<'PY'
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" "$F" "$V4" "$V5" "$F2" "$V6" <<'PY'
 import hashlib, os, socket, subprocess, sys, threading, time
-tr, port, keys, node, view, other, T, mode, view2, view3, fake, view4, view5 = sys.argv[1:]
+tr, port, keys, node, view, other, T, mode, view2, view3, fake, view4, view5, fake2, view6 = sys.argv[1:]
 bad = []
 def ev(sess, form):
     return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
@@ -325,6 +327,54 @@ if mode == "package":
     if e3 in s3: bad.append("under other scopes, the kept snapshot still served x/two")
     if e1 not in s3: bad.append("under other scopes, the new snapshot lacks x/one")
     if "scopes x/one" not in open(f"{T}/root/keep/viewer-snap/key").read(): bad.append("the snapshot's key isn't the new scopes")
+    # a node that hands out a cursor, then calls it unknown (server2's read doors, 12-13): the viewer
+    # neither wipes its snapshot again and again nor resets pages; it logs and stalls
+    C1 = "c" * 64
+    rec = f"{'d' * 64} x/one x.note 11\nsig 0\nfield 1"
+    asked = {"-": 0, "c1": 0}
+    def self_node():
+        srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", int(fake2))); srv.listen(16)
+        def serve(c):
+            buf = b""
+            try:
+                while True:
+                    d = c.recv(4096)
+                    if not d: return
+                    buf += d
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line == b"pull -":
+                            asked["-"] += 1
+                            body = (f"{C1} 1\n" + rec).encode()
+                            c.sendall(f"ok {len(body)}\n".encode() + body)
+                        elif line.startswith(b"pull "):
+                            asked["c1"] += 1; c.sendall(b"err 14\nunknown cursor")
+            except OSError: return
+        while True:
+            c, _ = srv.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+    threading.Thread(target=self_node, daemon=True).start()
+    time.sleep(0.3)
+    new("viewer-self", f"{T}/viewer-self.toml"); up(view6); time.sleep(3.0)
+    key = f"{T}/root/self/viewer-snap/key"
+    m1 = os.stat(key).st_mtime_ns if os.path.exists(key) else None
+    n1 = asked["-"]
+    time.sleep(4.0)
+    m2 = os.stat(key).st_mtime_ns if os.path.exists(key) else None
+    if m1 is None or m1 != m2: bad.append(f"a node refusing its own cursor: the snapshot was wiped again ({m1} -> {m2})")
+    if asked["-"] - n1 > 1: bad.append(f"a node refusing its own cursor: the viewer pulled from the start {asked['-'] - n1} more times in 4 s (a loop)")
+    log = open(f"{T}/root/self/viewer/state/node-refused").read() if os.path.exists(f"{T}/root/self/viewer/state/node-refused") else ""
+    if "snapshot " + C1 not in log: bad.append(f"a node refusing its own cursor isn't logged: {log!r}")
+    r = http("GET", "/personal/f/test/live?after=-", read=2.5, at=view6)
+    if "event: reset" in r: bad.append("a node refusing its own cursor: a page was told to reset")
+    if "d" * 64 not in r: bad.append("a node refusing its own cursor: the page didn't get what came before")
+    rp = raw(f"/personal/f/test/live/pull?after={C1}", at=view6)
+    if not rp.startswith(b"HTTP/1.1 503"): bad.append(f"pull from a cursor the node handed out, then refused: {rp[:40]!r}, wanted 503")
+    # pull asked again and again with that cursor: still 503, and the log gains at most a line (lux)
+    before = len(open(f"{T}/root/self/viewer/state/node-refused").read().splitlines())
+    for i in range(20): raw(f"/personal/f/test/live/pull?after={C1}", at=view6, read=0.5)
+    after = len(open(f"{T}/root/self/viewer/state/node-refused").read().splitlines())
+    if after - before > 1: bad.append(f"20 refused pulls wrote {after - before} log lines")
     # a malformed scopes arg stops the start: nothing listens
     for b in ("bad1", "bad2", "bad3"):
         subprocess.run([tr, "-p", port, "new", f"viewer-{b}", "--manifest", f"{T}/viewer-{b}.toml"], capture_output=True, text=True)

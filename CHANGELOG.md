@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (experiment 0350)
+
+- A node that calls unknown a cursor it handed out in this run (server2, 12-13: its read doors
+  refused the seen events written before 0343 moved its store) no longer makes the viewer wipe its
+  snapshot and reset pages in a loop (a core busy for hours). For such a cursor the viewer logs it
+  (viewer/state/node-refused, at most a line a minute), stalls the snapshot or the page, and tries
+  again on the minute tick;
+  pull answers 503, not 409. A cursor from disk or an older run still starts over, as before.
+
 ## v0.1.2 (2026-12-13, experiment 0350)
 
 - `pull` (STREAM.md 2.6): `GET <base>/live/pull?after=<cursor|->&pages=<1..16>` answers the node's

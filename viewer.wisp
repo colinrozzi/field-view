@@ -255,6 +255,41 @@
   ; stream ends. Not asked with get: a read door answers a seen event outside its scopes as
   ; missing, so every cursor would look unknown there. A node of the field library before
   ; field-node answers such a cursor as caught up, and gets no reset.
+  ; The cursors this viewer handed out in this run (to pages, and as its snapshot's): the node called
+  ; one of them unknown only by contradicting itself, not because its store started anew (server2,
+  ; 12-13: its read doors refused their own cursors in the old part of its chain, and the viewer
+  ; wiped its snapshot and reset its pages in a loop, a core busy for hours). So for one of these
+  ; the viewer never resets or wipes: it logs it (REFUSED-FILE), stalls that page or the snapshot,
+  ; and tries again on the minute tick. At most ISSUED-MAX are kept; past that the map starts over,
+  ; which at worst lets one more reset through.
+  ; 0 the map (cursor -> 1), 1 how many it holds
+  (define ISSUED (vector (hash-map) 0))
+  (define ISSUED-MAX 4096)
+  (define issue (lambda (c)
+    (if (or (string=? c "") (string=? c "-")) 0
+      (begin
+        (if (<= ISSUED-MAX (vector-ref ISSUED 1)) (begin (vector-set! ISSUED 0 (hash-map)) (vector-set! ISSUED 1 0)) 0)
+        (match (map-get (vector-ref ISSUED 0) c)
+          ((some x) 0)
+          ((none) (begin (map-set! (vector-ref ISSUED 0) c 1) (vector-set! ISSUED 1 (+ 1 (vector-ref ISSUED 1))))))))))
+  (define issued? (lambda (c) (match (map-get (vector-ref ISSUED 0) c) ((some x) 1) ((none) 0))))
+  (define REFUSED-FILE "viewer/state/node-refused")
+  ; at most one line a minute, with how many refusals it held back since the last (lux: a page or
+  ; anyone asking pull again and again with such a cursor must not make a write per request)
+  (define REFUSED-AT (vector 0 0))   ; 0 the unix second of the last line, 1 refusals held back since
+  (define refused (lambda (what c)
+    (let (t (s32 (/ (now) 1000u64)))
+      (if (< (- t (vector-ref REFUSED-AT 0)) 60)
+        (begin (vector-set! REFUSED-AT 1 (+ 1 (vector-ref REFUSED-AT 1))) "refused")
+        (begin
+          (match (f-read-text REFUSED-FILE)
+            ((ok x) (if (< DROPS-MAX (string-len x)) (begin (f-delete (string-append REFUSED-FILE ".old")) (f-rename REFUSED-FILE (string-append REFUSED-FILE ".old"))) 0))
+            ((err x) 0))
+          (f-append REFUSED-FILE (string-append (num->str t) " " what " " c
+            (if (< 0 (vector-ref REFUSED-AT 1)) (string-append " (and " (num->str (vector-ref REFUSED-AT 1)) " more held back)") "") "\n"))
+          (vector-set! REFUSED-AT 0 t)
+          (vector-set! REFUSED-AT 1 0)
+          "refused")))))
   (define reset-page (lambda (cid)
     (begin
       (page-send cid "event: reset\ndata: -\n\n" "reset")
@@ -265,11 +300,14 @@
   ; send cid what the node has after its cursor, up to n pages -> "more", "done" or "dropped"
   (define pump (lambda (cid node after n)
     (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
-      (if (= (list-get f 0) 0) (if (string=? (list-get f 1) "unknown cursor") (reset-page cid) "done")
+      (if (= (list-get f 0) 0)
+        (if (not-str= (list-get f 1) "unknown cursor") "done"
+          (if (= (issued? after) 1) (begin (page-send cid ": the node refused its own cursor\n\n" "stream") (refused "stream" after) "done")
+            (reset-page cid)))
         (let (p (list-get f 1))
           (let (j (string-index p b-nl 0))
             (let (head (split-from (substring p 0 j) b-space 0 (list)))
-              (let (cursor (list-get head 0))
+              (let (cursor (begin (issue (list-get head 0)) (list-get head 0)))
                 (if (or (string=? cursor "-") (string=? cursor after))
                   (begin (page-send cid (string-append "event: at\ndata: " (if (string=? after "") "-" after) " 0\n\n") "stream") "done")
                   (if (= (begin (records-to p (+ j 1) "" (lambda (piece) (if (string=? (state cid) "") 0 (page-send cid piece "stream"))) 0)
@@ -310,7 +348,10 @@
   ; snapshot is dropped and built again from the start
   (define grow (lambda (node after n)
     (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
-      (if (= (list-get f 0) 0) (if (string=? (list-get f 1) "unknown cursor") (begin (snap-anew) "anew") "done")
+      (if (= (list-get f 0) 0)
+        (if (not-str= (list-get f 1) "unknown cursor") "done"
+          ; a cursor this run got from the node: don't wipe (see ISSUED); one from disk: start anew
+          (if (= (issued? after) 1) (refused "snapshot" after) (begin (snap-anew) "anew")))
         (let (p (list-get f 1))
           (let (j (string-index p b-nl 0))
             (let (head (split-from (substring p 0 j) b-space 0 (list)))
@@ -324,7 +365,7 @@
   ; a page's events onto the newest chunk (a new one past CHUNK bytes) in pieces, then its cursor
   ; and the state once: the events go in before the cursor moves, as snap-append's
   (define snap-append-page (lambda (p i at)
-    (let (st (snap-state))
+    (let (st (begin (issue at) (snap-state)))
       (let (k (if (< CHUNK (list-get st 1)) (+ (list-get st 0) 1) (list-get st 0)))
         (let (n (records-to p i "" (lambda (piece) (f-append (chunk-path k) piece)) 0))
           (begin
@@ -413,6 +454,8 @@
             (let (r (pull-page node from))
               (begin
                 (tcp-close node)
+                (if (and (string=? (list-get r 0) "unknown") (= (issued? from) 1))
+                  (begin (refused "pull" from) (refuse cid "503 Service Unavailable"))
                 (if (string=? (list-get r 0) "unknown")
                   (begin
                     (tcp-send cid "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nerr 14\nunknown cursor")
@@ -421,10 +464,10 @@
                   (begin
                     (tcp-send cid (string-append "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
                       "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: " PAGE-CSP "\r\nConnection: close\r\n\r\n"))
-                    (pull-sent cid r (- pages 1)))))))))))))
+                    (pull-sent cid r (- pages 1))))))))))))))
   ; after a reply went out: close if it was the last, else wait for the next pullout tick
   (define pull-sent (lambda (cid r left)
-    (if (= (send-pieces cid (list-get r 1)) 0) "dropped"
+    (if (= (begin (issue (list-get r 2)) (send-pieces cid (list-get r 1))) 0) "dropped"
       (if (or (< left 1) (not-str= (list-get r 3) "1") (string=? (list-get r 2) "-")) (pull-done cid)
         (begin (f-write (path cid) (string-append "pull " (list-get r 2) " " (num->str left))) (set-interval "pullout" GAP) "pulling")))))
   ; "pullout": one page to the first page still pulling, one per tick in all
