@@ -100,49 +100,48 @@ The server sends `reset` and closes the stream. The page forgets everything it k
 A comment line, `: ping`, then a blank line, at least every 25 seconds on an open stream.
 Proxies in front (Caddy, colinrozzi/front, which closes after 120 s with no data) see traffic.
 
-### 2.6 `records`: catching up in bulk (the word `records`)
+### 2.6 `pull`: catching up as a peer does (the word `pull`)
 
-A server whose `hello` says `stream 1 records` also answers:
+Two field nodes sync by pulling pages after a cursor (SPEC-node 8.5): `pull <after>` answers
+`ok <n>\n` and n bytes, the payload `<cursor> <more>\n` and a page of records, each
+`<id> <scope> <kind> <len>\n` and the event's file; the peer repeats from the new cursor until
+`more` is 0, then follows what is new. A page catches up the same way, over https, with the same
+framing, so the browser syncs like a peer and one spec serves both (colin, tova, 12-13). The server
+passes the node's pages through almost as they are and does no work per line, so a big field comes
+at the speed of the node and the network (server2's 132,000 events, 12-13).
 
-```
-GET <base>/live/records?after=<cursor>
-```
-
-It returns the events after the cursor in the node's own record format, page after page, which the
-server copies almost as the node sends them. Per event it does no work, so a page catches up a big
-field at the speed of the node and the network, not of the server (server2's 132,000 events, 12-13).
-
-**The response:**
-- `200`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Cache-Control:
-  no-store` and the same CSP as the page's. It is never served as anything a browser renders: the
-  records are raw event files, and anyone can write an event's body (lux).
-- The cursor is checked as for the stream (1). A cursor the node doesn't know is answered
-  `409`, and the page starts over as for `reset` (2.4).
-- The body is pages, until the server has sent what the node had when the request came in, then the
-  response ends. Each page:
+A server whose `hello` says `stream 1 pull` also answers:
 
 ```
-page <cursor> <more> <n>\n
-<id> <scope> <kind> <len>\n<len bytes: the event's file>      (n times)
+GET <base>/live/pull?after=<cursor|->&pages=<1..16>
 ```
 
-`<cursor>` is the seen-chain cursor after the page's last event, `<more>` 1 while the node has more.
-The record header is the node's pull record header (SPEC-node 8.5), and the file is the same file
-`ev` carries.
+**The body** is up to `pages` replies in the node's own framing, one after another, ending early
+after a payload whose `more` is 0:
 
-**What the server sends** is what the stream would send: the node's read door filters by scope, as
-it does for the stream, and the server still never sends an event in `private/` or one outside its
-scopes. No filtering moves from the door to the server (lux). A CR in a file doesn't matter here,
-since nothing is framed by lines.
+```
+ok <n>\n<n bytes: "<cursor> <more>\n" then records "<id> <scope> <kind> <len>\n<file>">
+```
 
-**How the page reads it** (lux): by length, with bounds. A record header must be exactly
-`<64 hex> <scope> <kind> <len>`, with `<len>` at most 1 MiB, and a page header exactly
-`page <cursor|-> <0|1> <n>`, with n at most 4096. On anything else the page stops reading, keeps
-what it parsed up to the last whole page, and falls back to the stream from that page's cursor. It
-never scans for the next header or trusts a length it hasn't checked.
+The page asks again with the last payload's cursor while `more` is 1, then opens the stream (1)
+from it for what is new. A cursor the node doesn't know is answered `409`, with the body
+`err 14\nunknown cursor`, and the page starts over as for `reset` (2.4). Without `pull` in `hello`,
+a page reads the snapshot as before.
 
-**Then** the page opens the stream (1) from the last page's cursor for what is new. A page that
-gets no `records` in `hello` reads the snapshot as before.
+**The response** (lux): `200`, `Content-Type: application/octet-stream`, `X-Content-Type-Options:
+nosniff`, `Cache-Control: no-store` and the page's CSP. It is never served as anything a browser
+renders: the records are raw event files, and anyone can write an event's body.
+
+**What the server sends** is what the stream would send (2.2): the node's read door filters by
+scope as for the stream, and the server still drops what it never sends (`private/`, scopes
+outside its own, a file with a CR), framing the payload anew around what is left. No filtering
+moves from the door to the server (lux).
+
+**How the page reads it** (lux): by length, with bounds. A reply header must be exactly
+`ok <n>` with n at most 4 MiB; a payload's first line exactly `<cursor|-> <0|1>`; a record header
+exactly `<64 hex> <scope> <kind> <len>` with len at most 1 MiB and within its payload. On anything
+else the page stops reading, keeps the pages it parsed whole, and goes on from the last whole
+page's cursor. It never scans for a next header or trusts a length it hasn't checked.
 
 ## 3. Order and repeats
 
@@ -159,6 +158,6 @@ gets no `records` in `hello` reads the snapshot as before.
   that is live.wisp's `POST <base>/live/send` and `/upload`, which aren't part of this spec.
 - **Blobs.** A later word in `hello`. When it comes, a blob is served with `nosniff` and as an
   attachment, never inline as HTML or SVG.
-- **Bulk catch-up without SSE framing** is in v1 as an optional word, `records` (2.6).
+- **Catching up as a peer**, in the node's own framing, is in v1 as an optional word, `pull` (2.6).
 - **Windowed reads.** No "the events around X". A page keeps what it has read, in IndexedDB, and
   streams from its cursor (tree-view's TREE.md 6.4).
