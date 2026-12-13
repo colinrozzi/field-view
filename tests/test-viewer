@@ -21,7 +21,7 @@
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd); TR=${THEATER_REPL:-theater-repl}
 free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free); F=$(free); V4=$(free)
+T=$(mktemp -d); P=$(free); N=$(free); V=$(free); V2=$(free); V3=$(free); O=$(free); F=$(free); V4=$(free); V5=$(free)
 trap '"$TR" -p "$P" down >/dev/null 2>&1; rm -rf "${T:?}"' EXIT
 mkdir -p "$T/root/vendor/field" "$T/root/field" "$T/keys" "$T/stores"
 cp "$H"/vendor/field/*.wisp "$T/root/vendor/field/"   # the test node's code
@@ -45,6 +45,9 @@ if [ -n "${VIEWER_PACKAGE:-}" ]; then
   pkgman "$T/viewer-bad3.toml" "$(free)" bad3 'x,'
   # a viewer reading a fake field-node, for reset
   pkgman "$T/viewer-fake.toml" "$V4" fake '*' /personal/f/test "$F"
+  # the snapshot kept across a restart, and started anew under other scopes (experiment 0350)
+  pkgman "$T/viewer-keep.toml" "$V5" keep '*'
+  pkgman "$T/viewer-keep-x.toml" "$V5" keep 'x/one'
 else
   cp "$H"/viewer.wisp "$H"/page.wisp "$H"/serve-viewer.wisp "$T/root/"
   printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
@@ -60,9 +63,9 @@ K=$("$TR" -p "$P" new keys)
 # something else listening, for the viewer to fail to dial
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',$O)); s.listen(); time.sleep(600)" & OTHER=$!
 trap 'kill $OTHER 2>/dev/null; "$TR" -p "$P" down >/dev/null 2>&1; [ -z "${KEEP:-}" ] || cp -r "$T" "$KEEP"; rm -rf "${T:?}"' EXIT
-python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" "$F" "$V4" <<'PY'
+python3 -I - "$TR" "$P" "$K" "$N" "$V" "$O" "$T" "${VIEWER_PACKAGE:+package}" "$V2" "$V3" "$F" "$V4" "$V5" <<'PY'
 import hashlib, os, socket, subprocess, sys, threading, time
-tr, port, keys, node, view, other, T, mode, view2, view3, fake, view4 = sys.argv[1:]
+tr, port, keys, node, view, other, T, mode, view2, view3, fake, view4, view5 = sys.argv[1:]
 bad = []
 def ev(sess, form):
     return subprocess.run([tr, "-p", port, "eval", sess, form], capture_output=True, text=True).stdout.strip()
@@ -224,6 +227,12 @@ if mode == "package":
             c, _ = srv.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
     threading.Thread(target=fake_node, daemon=True).start()
     time.sleep(0.3)
+    # a snapshot planted under the fake viewer's own key, whose cursor the fake node calls unknown:
+    # the viewer keeps it at start (the key matches), then drops it at its first pull (experiment 0350)
+    os.makedirs(f"{T}/root/fake/viewer-snap", exist_ok=True)
+    planted = "event: ev\ndata: " + "f" * 64 + " x/old x.note\ndata: planted\n\n"
+    for name, text in (("key", f"format 1\nnode 127.0.0.1:{fake}\nscopes *\n"), ("0", planted), ("0.at", "e" * 64), ("state", f"0 {len(planted)}")):
+        open(f"{T}/root/fake/viewer-snap/{name}", "w").write(text)
     subprocess.run([tr, "-p", port, "new", "viewer-fake", "--manifest", f"{T}/viewer-fake.toml"], capture_output=True, text=True)
     for i in range(40):
         try: socket.create_connection(("127.0.0.1", int(view4)), timeout=1).close(); break
@@ -234,6 +243,37 @@ if mode == "package":
     r = http("GET", "/personal/f/test/live?after=-", read=1.5, at=view4)
     if "event: reset" in r: bad.append("a stream from the start got a reset")
     if "event: hello" not in r: bad.append(f"the fake node's stream has no hello: {r[-200:]!r}")
+    time.sleep(1.0)
+    r = http("GET", "/personal/f/test/live/snapshot", read=2.0, at=view4)
+    if "f" * 64 in r or "planted" in r: bad.append("a snapshot whose cursor the node calls unknown was served, not started anew")
+    # the snapshot is kept across a restart: its files stay as they were, and it is served at once
+    def up(p):
+        for i in range(40):
+            try: socket.create_connection(("127.0.0.1", int(p)), timeout=1).close(); return True
+            except OSError: time.sleep(0.25)
+        return False
+    def new(name, man):
+        return subprocess.run([tr, "-p", port, "new", name, "--manifest", man], capture_output=True, text=True).stdout.strip()
+    k1 = new("viewer-keep", f"{T}/viewer-keep.toml"); up(view5); time.sleep(2.0)
+    s1 = http("GET", "/personal/f/test/live/snapshot", read=2.0, at=view5)
+    c0 = f"{T}/root/keep/viewer-snap/0"
+    before = (os.stat(c0).st_ino, os.stat(c0).st_mtime_ns) if os.path.exists(c0) else None
+    if e1 not in s1 or e3 not in s1: bad.append("the keep viewer's snapshot lacks the node's events")
+    subprocess.run([tr, "-p", port, "stop", k1], capture_output=True, text=True)
+    time.sleep(1.0)
+    k2 = new("viewer-keep-2", f"{T}/viewer-keep.toml"); up(view5)
+    s2 = http("GET", "/personal/f/test/live/snapshot", read=2.0, at=view5)
+    after = (os.stat(c0).st_ino, os.stat(c0).st_mtime_ns) if os.path.exists(c0) else None
+    if not before or before != after: bad.append(f"a restart rebuilt the snapshot instead of keeping it: {before} -> {after}")
+    if e1 not in s2 or e3 not in s2: bad.append("after a restart, the kept snapshot lacks the node's events")
+    # the same directory under other scopes: the snapshot starts anew, and carries only x/one
+    subprocess.run([tr, "-p", port, "stop", k2], capture_output=True, text=True)
+    time.sleep(1.0)
+    new("viewer-keep-x", f"{T}/viewer-keep-x.toml"); up(view5); time.sleep(2.0)
+    s3 = http("GET", "/personal/f/test/live/snapshot", read=2.0, at=view5)
+    if e3 in s3: bad.append("under other scopes, the kept snapshot still served x/two")
+    if e1 not in s3: bad.append("under other scopes, the new snapshot lacks x/one")
+    if "scopes x/one" not in open(f"{T}/root/keep/viewer-snap/key").read(): bad.append("the snapshot's key isn't the new scopes")
     # a malformed scopes arg stops the start: nothing listens
     for b in ("bad1", "bad2", "bad3"):
         subprocess.run([tr, "-p", port, "new", f"viewer-{b}", "--manifest", f"{T}/viewer-{b}.toml"], capture_output=True, text=True)

@@ -2,6 +2,10 @@
 
 ## Unreleased (experiment 0350)
 
+- The snapshot is kept across restarts (viewer-snap/key: its format, the node it reads, the scopes
+  it serves), so a deploy doesn't rebuild a big field's snapshot from nothing (server2, 12-13). Any
+  other key at start, or a node that calls the snapshot's cursor unknown, starts it anew (lux).
+
 - Stream v1 (`docs/STREAM.md`): the stream and the snapshot start with `event: hello` /
   `data: stream 1`.
 - A stream from a cursor the node answers `unknown cursor` (field-node, e.g. server2's read doors)
