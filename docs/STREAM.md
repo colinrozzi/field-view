@@ -100,7 +100,7 @@ The server sends `reset` and closes the stream. The page forgets everything it k
 A comment line, `: ping`, then a blank line, at least every 25 seconds on an open stream.
 Proxies in front (Caddy, colinrozzi/front, which closes after 120 s with no data) see traffic.
 
-## 2.6 `records`: catching up in bulk (the word `records`)
+### 2.6 `records`: catching up in bulk (the word `records`)
 
 A server whose `hello` says `stream 1 records` also answers:
 
