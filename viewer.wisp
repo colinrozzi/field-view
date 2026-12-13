@@ -277,6 +277,10 @@
   ; viewer-snap/<k> are chunks of SSE text, about CHUNK bytes each, oldest first;
   ; viewer-snap/<k>.at is the cursor after chunk k's last event; viewer-snap/state is
   ; "<k> <bytes>", the chunk being filled. A snapshot goes out one chunk per wake.
+  ; viewer-snap/key is what it was built from (snap-key). It is kept across restarts while the key
+  ; is the same, so a restart (a deploy) doesn't rebuild a big field's snapshot from nothing
+  ; (server2's whole field, 12-13); any other key, or a node that calls its cursor unknown, starts
+  ; it anew (lux: it never serves what the node or the scopes no longer give it).
   (define CHUNK 16384)
   (define SNAP "viewer-snap")
   (define snap-state (lambda ()
@@ -294,10 +298,12 @@
     (begin (f-append "viewer/state/put-failed" (string-append p ": the " step " failed\n")) "failed")))
   (define chunk-at (lambda (k) (match (f-read-text (string-append (chunk-path k) ".at")) ((ok t) t) ((err e) ""))))
   (define snap-at (lambda () (let (st (snap-state)) (chunk-at (list-get st 0)))))
-  ; append what the node has after the snapshot's cursor, up to n pages -> "more" or "done"
+  ; append what the node has after the snapshot's cursor, up to n pages -> "more", "done", or
+  ; "anew" when the node calls the cursor unknown (another node, or its store started anew): the
+  ; snapshot is dropped and built again from the start
   (define grow (lambda (node after n)
     (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
-      (if (= (list-get f 0) 0) "done"
+      (if (= (list-get f 0) 0) (if (string=? (list-get f 1) "unknown cursor") (begin (snap-anew) "anew") "done")
         (let (p (list-get f 1))
           (let (j (string-index p b-nl 0))
             (let (head (split-from (substring p 0 j) b-space 0 (list)))
@@ -323,7 +329,7 @@
       ((err e) "node unreachable")
       ((ok node)
         (let (r (grow node (snap-at) PAGES))
-          (begin (tcp-close node) (if (string=? r "more") (set-interval "snap" GAP) 0) r))))))
+          (begin (tcp-close node) (if (or (string=? r "more") (string=? r "anew")) (set-interval "snap" GAP) 0) r))))))
   ; GET <base>/live/snapshot: the head now, then the chunks (snap-next). No Content-Length:
   ; the response ends when the connection closes.
   (define begin-snapshot (lambda (cid)
@@ -472,13 +478,21 @@
   (define viewer-closed (lambda (e) (busy "closed" (car e) (lambda () (closed-run e)))))
   (define viewer-tick (lambda (name) (busy "tick" name (lambda () (tick-run name)))))
 
-  ; the snapshot is built anew on every start (a viewer's field is small; live keeps its own)
+  ; the snapshot's key: the format of its chunks, the node it reads and the scopes it serves
+  (define SNAP-KEY (vector ""))
+  (define snap-key (lambda (node scopes) (string-append "format 1\nnode " node "\nscopes " scopes "\n")))
   (define forget-files (lambda (fs)
     (if (null? fs) 0 (begin (f-delete (string-append SNAP "/" (car fs))) (forget-files (cdr fs))))))
+  ; drop every chunk and start again, with the key it is built under
   (define snap-anew (lambda ()
     (begin
       (match (f-list SNAP) ((ok es) (forget-files (to-cons (names es 0 (list))))) ((err e) 0))
-      (f-mkdir SNAP))))
+      (f-mkdir SNAP)
+      (put (string-append SNAP "/key") (vector-ref SNAP-KEY 0)))))
+  ; at start: keep the snapshot when it was built under this key, else start it anew -> "kept" or "anew"
+  (define snap-resume (lambda ()
+    (if (string=? (match (f-read-text (string-append SNAP "/key")) ((ok t) t) ((err e) "")) (vector-ref SNAP-KEY 0)) "kept"
+      (begin (snap-anew) "anew"))))
   ; addr: where to listen (127.0.0.1:<port>); node: the node to read; base: the page path;
   ; dir: the directory its state goes under ("" or ending in /); scopes: "*" or prefixes, a,b
   (define viewer-start (lambda (addr node base dir scopes)
@@ -498,7 +512,8 @@
       (forget-all (clients))
       (f-write WATCH-FILE "")
       (f-delete ADV-MARK)
-      (snap-anew)
+      (vector-set! SNAP-KEY 0 (snap-key node scopes))
+      (snap-resume)
       (set-interval "snap" GAP)
       (watch)
       (set-interval "minute" 25000)
