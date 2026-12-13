@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (experiment 0350)
+
+- `pull` (STREAM.md 2.6): `GET <base>/live/pull?after=<cursor|->&pages=<1..16>` answers the node's
+  pull replies in its own framing (`ok <n>` and the payload), filtered as the stream is and framed
+  anew, so a page catches up as a peer does, at the speed of the node and the network. `hello` says
+  `stream 1 pull`. An unknown cursor gets 409 and `err 14\nunknown cursor`. Served as
+  application/octet-stream, nosniff, under the page's CSP (lux).
+
 ## v0.1.1 (2026-12-13, experiment 0350)
 
 - The viewer stays responsive on a big field (remy, #6): the stream is cut into 16 KB pieces, and
