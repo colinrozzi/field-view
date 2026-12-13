@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (experiment 0350)
+## v0.1.3 (2026-12-13, experiment 0350)
 
 - A node that calls unknown a cursor it handed out in this run (server2, 12-13: its read doors
   refused the seen events written before 0343 moved its store) no longer makes the viewer wipe its
