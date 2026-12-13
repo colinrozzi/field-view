@@ -115,11 +115,15 @@
       (let (n (s32 (string-ref t i)))
         (if (or (and (<= 48 n) (<= n 57)) (and (<= 97 n) (<= n 102))) (hex-ok t (+ i 1)) 0)))))
   (define cursor-ok (lambda (c) (if (and (= (string-len c) 64) (= (hex-ok c 0) 1)) c "")))
-  (define query-after (lambda (target)
-    (let (i (find-str target "after=" 0))
-      (if (< i 0) ""
-        (let (e (string-index target b-amp i))
-          (substring target (+ i 6) (if (< e 0) (string-len target) e)))))))
+  (define query-after (lambda (target) (query-param target "after")))
+  ; the value of name= in the target's query, or ""
+  (define query-param (lambda (target name)
+    (let (q (string-index target (string-ref "?" 0) 0))
+      (if (< q 0) ""
+        (let (i (find-str target (string-append name "=") q))
+          (if (< i 0) ""
+            (let (e (string-index target b-amp i))
+              (substring target (+ i (+ 1 (string-len name))) (if (< e 0) (string-len target) e)))))))))
 
   ; the page (page.wisp): <base>, <base>/, <base>/app.js and <base>/app.css
   (define is-page (lambda (target rest) (string=? (target-path target) (string-append (conf CONF-BASE) rest))))
@@ -132,7 +136,7 @@
       (tcp-close cid)
       "page")))
   ; stream v1's first event (docs/STREAM.md 2.1), in every stream and snapshot
-  (define HELLO "event: hello\ndata: stream 1\n\n")
+  (define HELLO "event: hello\ndata: stream 1 pull\n\n")
   (define refuse (lambda (cid status)
     (begin
       (tcp-send cid (string-append "HTTP/1.1 " status "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"))
@@ -140,8 +144,9 @@
       (tcp-close cid)
       "refused")))
 
+  ; the pages streaming or pulling (both count to MAX-STREAMS)
   (define streaming-count (lambda (cs n)
-    (if (null? cs) n (streaming-count (cdr cs) (if (= (has-prefix (state (car cs)) "at ") 1) (+ n 1) n)))))
+    (if (null? cs) n (streaming-count (cdr cs) (if (or (= (has-prefix (state (car cs)) "at ") 1) (= (has-prefix (state (car cs)) "pull ") 1)) (+ n 1) n)))))
 
   (define begin-stream (lambda (cid head)
     (let (line (substring head 0 (let (e (find-str head "\r\n" 0)) (if (< e 0) (string-len head) e))))
@@ -152,6 +157,8 @@
         (if (= (is-page (list-get w 1) "/app.js") 1) (send-page cid "text/javascript" PAGE-JS)
         (if (= (is-page (list-get w 1) "/app.css") 1) (send-page cid "text/css" PAGE-CSS)
         (if (= (is-path (list-get w 1) "/snapshot") 1) (begin-snapshot cid)
+        (if (= (is-path (list-get w 1) "/pull") 1)
+          (if (<= MAX-STREAMS (streaming-count (clients) 0)) (refuse cid "503 Service Unavailable") (begin-pull cid (list-get w 1)))
         (if (= (is-path (list-get w 1) "") 0) (refuse cid "404 Not Found")
         (if (<= MAX-STREAMS (streaming-count (clients) 0)) (refuse cid "503 Service Unavailable")
           (let (from (let (l (cursor-ok (header-any head "Last-Event-ID" "last-event-id")))
@@ -162,7 +169,7 @@
                 "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n: hello\n\n" HELLO))
               (f-write (path cid) (string-append "at " from))
               (set-interval "catchup" GAP)
-              "streaming"))))))))))))))
+              "streaming")))))))))))))))
 
   ; ── streaming ─────────────────────────────────────────────────────────
   ; one pull record "<id> <scope> <kind> <len>\n<file>" -> SSE text, or "" for one the viewer
@@ -361,6 +368,81 @@
                 (tcp-close cid)
                 "done"))))))))
 
+  ; ── pull: catching up as a peer does (docs/STREAM.md 2.6) ─────────────
+  ; GET <base>/live/pull?after=<cursor|->&pages=<1..16>: up to that many of the node's pull replies,
+  ; in its own framing ("ok <n>\n" and the payload), each payload's records filtered as the stream's
+  ; (sendable) and framed anew. The first page is pulled at once, so a cursor the node calls unknown
+  ; gets 409 before any head; each further page is one pull a "pullout" tick (state "pull <cursor>
+  ; <pages left>"), so no evaluation runs past its step limit. The response ends after a payload
+  ; whose more is 0, or after the pages asked for.
+  (define PULL-MAX 16)
+  ; the records of payload p from i that the stream would send -> (list pieces bytes), each piece a
+  ; record's header line and file, as the node sent them
+  (define kept-records (lambda (p i pieces n)
+    (let (j (if (>= i (string-len p)) -1 (string-index p b-nl i)))
+      (if (< j 0) (list pieces n)
+        (let (w (split-from (substring p i j) b-space 0 (list)))
+          (let (end (if (< (length w) 4) -1 (+ (+ j 1) (digits-from (list-get w 3) 0 0))))
+            (if (or (< end 0) (< (string-len p) end)) (list pieces n)
+              (if (= (sendable w (substring p (+ j 1) end)) 1)
+                (kept-records p end (list-push pieces (substring p i end)) (+ n (- end i)))
+                (kept-records p end pieces n)))))))))
+  ; one pull from after -> (list "ok" reply cursor more), (list "unknown"), or (list "err" why)
+  (define pull-page (lambda (node after)
+    (let (f (peer-request node (string-append "pull " (if (string=? after "") "-" after) "\n")))
+      (if (= (list-get f 0) 0)
+        (if (string=? (list-get f 1) "unknown cursor") (list "unknown") (list "err" (list-get f 1)))
+        (let (p (list-get f 1))
+          (let (j (string-index p b-nl 0))
+            (if (< j 0) (list "err" "no page head")
+              (let (head (split-from (substring p 0 j) b-space 0 (list)))
+                (let (kr (kept-records p (+ j 1) (list) 0))
+                  (let (first (string-append (list-get head 0) " " (list-get head 1) "\n"))
+                    (list "ok" (cons (string-append "ok " (num->str (+ (string-len first) (list-get kr 1))) "\n" first) (to-cons (list-get kr 0)))
+                          (list-get head 0) (list-get head 1))))))))))))
+  ; send a reply's pieces (a cons list) -> 1, or 0 if a send failed (the page is forgotten)
+  (define send-pieces (lambda (cid ps)
+    (if (null? ps) 1 (if (= (page-send cid (car ps) "pull") 0) 0 (send-pieces cid (cdr ps))))))
+  (define pull-done (lambda (cid) (begin (f-delete (path cid)) (tcp-close cid) "pulled")))
+  (define begin-pull (lambda (cid target)
+    (let (from (cursor-ok (query-param target "after")))
+      (let (pages (let (n (digits-from (query-param target "pages") 0 0)) (if (< n 1) 1 (if (< PULL-MAX n) PULL-MAX n))))
+        (match (tcp-connect (NODE))
+          ((err e) (refuse cid "503 Service Unavailable"))
+          ((ok node)
+            (let (r (pull-page node from))
+              (begin
+                (tcp-close node)
+                (if (string=? (list-get r 0) "unknown")
+                  (begin
+                    (tcp-send cid "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nerr 14\nunknown cursor")
+                    (pull-done cid))
+                (if (string=? (list-get r 0) "err") (refuse cid "502 Bad Gateway")
+                  (begin
+                    (tcp-send cid (string-append "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
+                      "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: " PAGE-CSP "\r\nConnection: close\r\n\r\n"))
+                    (pull-sent cid r (- pages 1)))))))))))))
+  ; after a reply went out: close if it was the last, else wait for the next pullout tick
+  (define pull-sent (lambda (cid r left)
+    (if (= (send-pieces cid (list-get r 1)) 0) "dropped"
+      (if (or (< left 1) (not-str= (list-get r 3) "1") (string=? (list-get r 2) "-")) (pull-done cid)
+        (begin (f-write (path cid) (string-append "pull " (list-get r 2) " " (num->str left))) (set-interval "pullout" GAP) "pulling")))))
+  ; "pullout": one page to the first page still pulling, one per tick in all
+  (define pull-next (lambda (cs)
+    (if (null? cs) "no pulls"
+      (let (st (state (car cs)))
+        (if (= (has-prefix st "pull ") 1)
+          (let (w (split-from st b-space 0 (list)))
+            (match (tcp-connect (NODE))
+              ((err e) (begin (set-interval "pullout" GAP) "node unreachable"))
+              ((ok node)
+                (let (r (pull-page node (list-get w 1)))
+                  (begin
+                    (tcp-close node)
+                    (if (not-str= (list-get r 0) "ok") (pull-done (car cs))
+                      (pull-sent (car cs) r (- (digits-from (list-get w 2) 0 0) 1))))))))
+          (pull-next (cdr cs)))))))
+
   ; the connections: the files in viewer/ (viewer/state/ is the viewer's own, not one)
   (define file-names (lambda (es i acc)
     (if (>= i (length es)) acc
@@ -455,13 +537,14 @@
       (if (string=? cid (watching)) (begin (f-write WATCH-FILE "") "unwatched")
         (begin (f-delete (path cid)) "closed")))))
   ; "catchup": more pages are waiting; "snap": more for the snapshot; "snapout": a snapshot is
-  ; being sent; "adv": the watch saw something new; "minute": keepalive, and re-open the watch
+  ; being sent; "pullout": a pull has more pages to send; "adv": the watch saw something new; "minute": keepalive, and re-open the watch
   (define tick-run (lambda (name)
     (if (string=? name "adv") (begin (clear-interval "adv") (f-delete ADV-MARK) (clear-interval "catchup") (snap-advance) (advance-all (clients)))
     (if (string=? name "catchup") (begin (clear-interval "catchup") (advance-all (clients)))
     (if (string=? name "snap") (begin (clear-interval "snap") (snap-advance))
     (if (string=? name "snapout") (begin (clear-interval "snapout") (snap-next (clients)))
-      (begin (beat) (watch) (snap-advance) (ping-all (clients)) (advance-all (clients)))))))))
+    (if (string=? name "pullout") (begin (clear-interval "pullout") (pull-next (clients)))
+      (begin (beat) (watch) (snap-advance) (ping-all (clients)) (advance-all (clients))))))))))
 
   ; each handler writes BUSY-FILE on entry and deletes it on return, so a hang names its call;
   ; the minute tick writes BEAT-FILE for a watchdog

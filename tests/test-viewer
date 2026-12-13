@@ -114,7 +114,7 @@ if e1 not in snap or e3 not in snap: bad.append("the snapshot lacks the node's e
 if e2 in snap or "a secret" in snap: bad.append("the snapshot carries a private/ event")
 if "event: at" not in snap: bad.append("the snapshot doesn't end with an 'at'")
 if "data: line two" not in snap: bad.append("a two-line event's lines aren't each a data line")
-if not snap.split("\r\n\r\n", 1)[-1].startswith("event: hello\ndata: stream 1\n\n"): bad.append("the snapshot doesn't start with a hello")
+if not snap.split("\r\n\r\n", 1)[-1].startswith("event: hello\ndata: stream 1 pull\n\n"): bad.append("the snapshot doesn't start with a hello")
 # a new event reaches an open stream
 c = socket.create_connection(("127.0.0.1", int(view)), timeout=5)
 c.sendall(b"GET /personal/f/test/live?after=- HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -127,9 +127,55 @@ while time.time() < end and e4.encode() not in got:
     except socket.timeout: pass
 c.close(); g = got.decode(errors="replace")
 if "text/event-stream" not in g: bad.append(f"the stream's head: {g[:120]!r}")
-if "event: hello\ndata: stream 1\n\n" not in g.split("event: ev", 1)[0]: bad.append("the stream doesn't start with a hello")
+if "event: hello\ndata: stream 1 pull\n\n" not in g.split("event: ev", 1)[0]: bad.append("the stream doesn't start with a hello")
 if e4 not in g: bad.append("a new event didn't reach the open stream")
 if e5 in g or "another secret" in g: bad.append("the stream carried a private/ event")
+# pull (STREAM.md 2.6): the node's replies, as a peer gets them, filtered as the stream is
+def raw(target, at=None, read=2.0):
+    c = socket.create_connection(("127.0.0.1", int(at or view)), timeout=5)
+    c.sendall(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    out = b""; end = time.time() + read; c.settimeout(0.3)
+    while time.time() < end:
+        try:
+            d = c.recv(65536)
+            if not d: break
+            out += d
+        except socket.timeout: pass
+    c.close(); return out
+def replies(body):
+    """body -> [(cursor, more, [(id, scope, kind, file)])], parsed by length; None if misframed"""
+    out, i = [], 0
+    while i < len(body):
+        nl = body.index(b"\n", i); head = body[i:nl].split(b" ")
+        if len(head) != 2 or head[0] != b"ok": return None
+        n = int(head[1]); payload = body[nl + 1:nl + 1 + n]
+        if len(payload) != n: return None
+        j = payload.index(b"\n"); cur, more = payload[:j].split(b" "); recs, k = [], j + 1
+        while k < len(payload):
+            e = payload.index(b"\n", k); w = payload[k:e].split(b" ")
+            ln = int(w[3]); recs.append((w[0].decode(), w[1].decode(), w[2].decode(), payload[e + 1:e + 1 + ln])); k = e + 1 + ln
+        out.append((cur.decode(), more.decode(), recs)); i = nl + 1 + n
+    return out
+r = raw("/personal/f/test/live/pull?after=-&pages=16")
+h, _, body = r.partition(b"\r\n\r\n"); hl = h.decode().lower()
+if not hl.startswith("http/1.1 200"): bad.append(f"pull: {hl[:40]!r}")
+elif "content-type: application/octet-stream" not in hl or "x-content-type-options: nosniff" not in hl or "content-security-policy: default-src 'none'" not in hl:
+    bad.append(f"pull: its head isn't octet-stream, nosniff and the CSP: {hl!r}")
+else:
+    rs = replies(body)
+    if rs is None: bad.append("pull: the replies aren't framed as the node's")
+    else:
+        ids = [x[0] for rp in rs for x in rp[2]]
+        if e1 not in ids or e3 not in ids: bad.append("pull lacks the node's events")
+        if e2 in ids or any(x[1].startswith("private/") for rp in rs for x in rp[2]): bad.append("pull carried a private/ event")
+        if rs[-1][1] != "0": bad.append(f"pull: the last payload's more is {rs[-1][1]}")
+        files = {x[0]: x[3] for rp in rs for x in rp[2]}
+        if b"hello" not in files.get(e1, b""): bad.append("pull: an event's file isn't the node's")
+        r1 = replies(raw("/personal/f/test/live/pull?after=-&pages=1").partition(b"\r\n\r\n")[2])
+        if not r1 or len(r1) != 1: bad.append(f"pull with pages=1: {len(r1) if r1 else r1} replies")
+        last = rs[-1][0]
+        rn = replies(raw(f"/personal/f/test/live/pull?after={last}").partition(b"\r\n\r\n")[2])
+        if not rn or [x for rp in rn for x in rp[2]]: bad.append("pull from the last cursor isn't empty")
 # refusals
 for t, want in (("/personal/f/test/live/../x", "404"), ("/personal/f/test/live/%2e%2e/x", "404"), ("/personal/f/test/x", "404"),
                 ("/personal/live", "404"), ("/personal/f/other/live", "404"), ("/personal/f/test/live/blob/ab", "404")):
@@ -175,6 +221,9 @@ if mode == "package":
     for sc in ("publicity", "x/onex", "x", "pub/./a", "pub//a"):
         if some[sc] in snap2: bad.append(f"the scoped viewer's snapshot carries {sc}")
     if e3 in snap2 or e2 in snap2: bad.append("the scoped viewer's snapshot carries x/two or private/")
+    rs2 = replies(raw("/personal/f/test/live/pull?after=-&pages=16", at=view2).partition(b"\r\n\r\n")[2]) or []
+    sc2 = {x[1] for rp in rs2 for x in rp[2]}
+    if "x/one" not in sc2 or sc2 - {"x/one", "x/one/sub", "pub", "pub/a"}: bad.append(f"the scoped viewer's pull: scopes {sorted(sc2)}")
     c = socket.create_connection(("127.0.0.1", int(view2)), timeout=5)
     c.sendall(b"GET /personal/f/test/live?after=- HTTP/1.1\r\nHost: x\r\n\r\n")
     time.sleep(1.0)
@@ -239,6 +288,8 @@ if mode == "package":
         except OSError: time.sleep(0.25)
     time.sleep(1.0)
     r = http("GET", "/personal/f/test/live?after=" + "4" * 64, read=2.5, at=view4)
+    rp = raw("/personal/f/test/live/pull?after=" + "4" * 64, at=view4)
+    if not rp.startswith(b"HTTP/1.1 409") or not rp.endswith(b"err 14\nunknown cursor"): bad.append(f"pull from an unknown cursor: {rp[-120:]!r}")
     if "event: reset\ndata: -\n\n" not in r: bad.append(f"an unknown cursor didn't get a reset: {r[-200:]!r}")
     r = http("GET", "/personal/f/test/live?after=-", read=1.5, at=view4)
     if "event: reset" in r: bad.append("a stream from the start got a reset")
