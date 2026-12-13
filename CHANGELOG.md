@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (experiment 0350)
+## v0.1.1 (2026-12-13, experiment 0350)
+
+- The viewer stays responsive on a big field (remy, #6): the stream is cut into 16 KB pieces, and
+  catch-up advances one connection per tick in round robin.
 
 - The snapshot is kept across restarts (viewer-snap/key: its format, the node it reads, the scopes
   it serves), so a deploy doesn't rebuild a big field's snapshot from nothing (server2, 12-13). Any
