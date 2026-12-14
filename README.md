@@ -59,5 +59,14 @@ bytes: CI builds twice and compares. A tag `vX.Y.Z` pushed by colinrozzi publish
 `field-viewer.wasm`, its sha256 and `field-viewer.toml` (`.github/workflows/release.yml`).
 Anyone can rebuild one with `nix build github:colinrozzi/field-view/vX.Y.Z#field-viewer`.
 
+**Main builds** (experiment 0354): after `ci` passes on a push to main, `.github/workflows/publish.yml`
+builds `field-viewer.wasm` from that commit the same way (twice, compared) and publishes it as
+`field-viewer-<commit>.wasm` (the full 40-hex commit) in the standing prerelease `main-builds`, never
+replacing one. Its asset `latest` is one line, `<commit> field-viewer.wasm <sha256>`, for the newest
+build; it moves only forward (to a commit that has the current one as an ancestor), so runs
+finishing out of order can't move it back. The newest 30 builds are kept. server2's deployer
+reads `latest` and deploys from it (colinrozzi/host, docs/0354-deployer.md), so a merge to main
+ships. `nix build github:colinrozzi/field-view/<commit>#field-viewer` rebuilds one. Tags stay for milestones.
+
 The login is not the viewer's: in front of it, Caddy (server3) or colinrozzi/front (server2)
 checks colin's login before a private viewer's routes, so the viewer never sees a cookie.
