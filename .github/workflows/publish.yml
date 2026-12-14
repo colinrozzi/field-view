@@ -1,0 +1,119 @@
+# Release on merge (experiment 0354): after ci passes on a push to main, build field-viewer.wasm from that
+# commit with nix (twice: --rebuild fails on any byte that differs) and publish it as
+# field-viewer-<commit>.wasm in the standing prerelease main-builds, then move its `latest` file,
+# `<commit> field-viewer.wasm <sha256>`, forward to it. server2's deployer reads `latest` and deploys
+# from there (host docs/0354-deployer.md). Anyone can rebuild a build with
+# nix build github:colinrozzi/field-view/<commit>#field-viewer. As release.yml: the write token never runs the build.
+# Hand tags (release.yml) stay, for milestones.
+name: publish
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    # only ci's own run on a push to main in this repo, and only when it passed
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+          submodules: true
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: build, then build again and compare (nix --rebuild fails on any byte that differs)
+        run: |
+          nix build .#field-viewer -L
+          nix build .#field-viewer --rebuild
+          mkdir dist && cp result/field-viewer.wasm result/field-viewer.wasm.sha256 dist/
+          cat dist/field-viewer.wasm.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: main-build
+          path: dist/
+          if-no-files-found: error
+
+  # its own job, so the write token never runs the build; one at a time, none cancelled, so
+  # `latest` is read and moved by one run at once
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      # the history, for the ancestry check; no build runs here
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: main-build
+          path: ${{ runner.temp }}/dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          DIST: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          sum=$(sha256sum "$DIST/field-viewer.wasm" | cut -d' ' -f1)
+          [ "$sum" = "$(cut -d' ' -f1 "$DIST/field-viewer.wasm.sha256")" ] || { echo "::error::sha256 file disagrees with the wasm"; exit 1; }
+          asset="field-viewer-$COMMIT.wasm"
+
+          # the standing prerelease: a store of builds by commit, not a version
+          if ! gh release view main-builds -R "$repo" >/dev/null 2>&1; then
+            gh release create main-builds -R "$repo" --prerelease --latest=false --target "$COMMIT" \
+              --title "main builds" \
+              --notes "Every green main build, as field-viewer-<commit>.wasm (the newest 30), and \`latest\`: \`<commit> field-viewer.wasm <sha256>\` of the newest. A store for server2's deployer (experiment 0354), not a version: its tag doesn't move. Rebuild one: nix build github:$repo/<commit>#field-viewer."
+          fi
+
+          # the build, never replaced
+          if gh release view main-builds -R "$repo" --json assets -q '.assets[].name' | grep -qxF "$asset"; then
+            echo "$asset is there already"
+          else
+            cp "$DIST/field-viewer.wasm" "$RUNNER_TEMP/$asset"
+            gh release upload main-builds -R "$repo" "$RUNNER_TEMP/$asset"
+          fi
+
+          # `latest` moves only forward: from an ancestor of this commit, or from nothing
+          cur=""
+          if gh release download main-builds -R "$repo" -p latest -O "$RUNNER_TEMP/latest.old" --clobber 2>/dev/null; then
+            cur=$(cut -d' ' -f1 "$RUNNER_TEMP/latest.old" | head -n1)
+          fi
+          if [ "$cur" = "$COMMIT" ]; then
+            echo "latest is $COMMIT already"
+          elif [ -n "$cur" ] && ! { git cat-file -e "$cur^{commit}" 2>/dev/null && git merge-base --is-ancestor "$cur" "$COMMIT"; }; then
+            echo "::notice::latest stays at $cur, which isn't an ancestor of $COMMIT (a newer build got there first)"
+          else
+            printf '%s %s %s\n' "$COMMIT" "field-viewer.wasm" "$sum" > "$RUNNER_TEMP/latest"
+            gh release upload main-builds -R "$repo" "$RUNNER_TEMP/latest" --clobber
+            echo "latest: $(cat "$RUNNER_TEMP/latest")"
+          fi
+
+          # keep the newest 30 builds
+          id=$(gh api "repos/$repo/releases/tags/main-builds" -q .id)
+          gh api --paginate "repos/$repo/releases/$id/assets?per_page=100" \
+            -q '.[] | select(.name | endswith(".wasm")) | "\(.created_at) \(.id) \(.name)"' \
+            | sort -r | tail -n +31 | while read -r _ aid name; do
+              echo "pruning $name"
+              gh api -X DELETE "repos/$repo/releases/assets/$aid"
+            done
+
+          # shellcheck disable=SC2016 # markdown backticks, not shell
+          printf '### main build\n\n`%s` sha256 `%s`\n' "$asset" "$sum" >> "$GITHUB_STEP_SUMMARY"
