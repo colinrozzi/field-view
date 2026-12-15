@@ -61,7 +61,7 @@ Anyone can rebuild one with `nix build github:colinrozzi/field-view/vX.Y.Z#field
 
 **Main builds** (experiment 0354): after `ci` passes on a push to main, `.github/workflows/publish.yml`
 builds `field-viewer.wasm` from that commit the same way (twice, compared) and publishes it as
-`field-viewer-<commit>.wasm` (the full 40-hex commit) in the standing prerelease `main-builds`, never
+`field-viewer-<commit>.wasm` (the full 40-hex commit) in the standing prerelease `main-builds-2` (its first, `main-builds`, was made immutable and its tag can't be reused), never
 replacing one. Its asset `latest` is one line, `<commit> field-viewer.wasm <sha256>`, for the newest
 build; it moves only forward (to a commit that has the current one as an ancestor), so runs
 finishing out of order can't move it back. The newest 30 builds are kept. server2's deployer
