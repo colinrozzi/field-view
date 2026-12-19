@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (experiment 0365)
+## v0.1.4 (2026-12-19)
 
 - Hosts: with a file `<dir>hosts` (one Host value a line, `# ` comments), the viewer answers only
   requests whose Host is listed and refuses any other, or none, with an empty `421 Misdirected
