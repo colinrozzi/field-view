@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (experiment 0365)
+
+- Hosts: with a file `<dir>hosts` (one Host value a line, `# ` comments), the viewer answers only
+  requests whose Host is listed and refuses any other, or none, with an empty `421 Misdirected
+  Request`. That defends a loopback viewer with no login (field-node's `bin/field-node-local`)
+  against DNS rebinding: a page from evil.example that points its name at 127.0.0.1 sends
+  `Host: evil.example` (lux). Read at start; a line that isn't a host[:port] stops the start.
+  Without the file, any Host, as before: server2's viewers run under the host's manifests and
+  behind the front, unchanged.
+
 ## v0.1.3 (2026-12-13, experiment 0350)
 
 - A node that calls unknown a cursor it handed out in this run (server2, 12-13: its read doors
