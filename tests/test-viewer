@@ -13,7 +13,9 @@
 # bundled viewer under package/field-viewer.toml: none of its code is on disk, its start file and
 # config come from the manifest (experiment 0290), and it evaluates nothing sent to it. Then a
 # second viewer with arg scopes serves only those scopes, on whole segments, and malformed scopes
-# stop the start (experiment 0348).
+# stop the start (experiment 0348). A viewer with a hosts file answers only those Host values and
+# refuses any other (a DNS-rebinding page's, Host: evil.example) with 421; a bad line stops the start
+# (experiment 0365).
 # Stream v1 (experiment 0350, docs/STREAM.md): the snapshot and the stream start with a hello; with
 # a package, a stream from a cursor field-node calls unknown (a fake node here) gets a reset.
 #   tests/test-viewer     (THEATER_REPL: a theater-repl with relative requires, wisp #157;
@@ -50,6 +52,12 @@ if [ -n "${VIEWER_PACKAGE:-}" ]; then
   # a node that refuses the cursor it just handed out (server2, 12-13): no loop (experiment 0350)
   pkgman "$T/viewer-self.toml" "$V6" self '*' /personal/f/test "$F2"
   pkgman "$T/viewer-keep-x.toml" "$V5" keep 'x/one'
+  # hosts (experiment 0365): only these Host values; and a hosts file with a bad line
+  export VIEW7=$(free); export VIEW8=$(free)
+  pkgman "$T/viewer-hosts.toml" "$VIEW7" hosts '*' /
+  printf '# a comment\n127.0.0.1:%s\n\nlocalhost:%s\r\n' "$VIEW7" "$VIEW7" > "$T/root/hosts/hosts"
+  pkgman "$T/viewer-badhosts.toml" "$VIEW8" badhosts '*' /
+  printf '127.0.0.1:%s\nevil example\n' "$VIEW8" > "$T/root/badhosts/hosts"
 else
   cp "$H"/viewer.wisp "$H"/page.wisp "$H"/serve-viewer.wisp "$T/root/"
   printf 'listen 127.0.0.1:%s\nnode 127.0.0.1:%s\nbase /personal/f/test\n' "$V" "$N" > "$T/root/viewer.conf"
@@ -97,9 +105,10 @@ for i in range(40):
     try: socket.create_connection(("127.0.0.1", int(view)), timeout=1).close(); break
     except OSError: time.sleep(0.25)
 time.sleep(1.5)   # the snapshot builds a few pages per wake
-def http(method, target, body=b"", read=1.5, at=None):
+def http(method, target, body=b"", read=1.5, at=None, host="x"):
     c = socket.create_connection(("127.0.0.1", int(at or view)), timeout=5)
-    c.sendall(f"{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    hh = "" if host is None else f"Host: {host}\r\n"
+    c.sendall(f"{method} {target} HTTP/1.1\r\n{hh}Content-Length: {len(body)}\r\n\r\n".encode() + body)
     out = b""; end = time.time() + read
     c.settimeout(0.3)
     while time.time() < end:
@@ -375,6 +384,28 @@ if mode == "package":
     for i in range(20): raw(f"/personal/f/test/live/pull?after={C1}", at=view6, read=0.5)
     after = len(open(f"{T}/root/self/viewer/state/node-refused").read().splitlines())
     if after - before > 1: bad.append(f"20 refused pulls wrote {after - before} log lines")
+    # hosts (experiment 0365): the listed Host values answer, any other (or none) gets 421
+    view7, view8 = os.environ["VIEW7"], os.environ["VIEW8"]
+    subprocess.run([tr, "-p", port, "new", "viewer-hosts", "--manifest", f"{T}/viewer-hosts.toml"], capture_output=True, text=True)
+    for i in range(40):
+        try: socket.create_connection(("127.0.0.1", int(view7)), timeout=1).close(); break
+        except OSError: time.sleep(0.25)
+    time.sleep(1.0)
+    for h in (f"127.0.0.1:{view7}", f"localhost:{view7}"):
+        s7 = status(http("GET", "/", read=1.0, at=view7, host=h))
+        if "200" not in s7: bad.append(f"hosts: GET / with Host {h}: {s7 or 'no answer'}, wanted 200")
+    if "200" not in status(http("GET", "/live/snapshot", read=1.5, at=view7, host=f"127.0.0.1:{view7}")): bad.append("hosts: the snapshot with a listed Host isn't 200")
+    for h in ("evil.example", f"evil.example:{view7}", "127.0.0.1", f"localhost:{view8}", "x", None):
+        for t in ("/", "/live/snapshot", "/live?after=-", "/app.js"):
+            r7 = http("GET", t, read=0.8, at=view7, host=h)
+            if "421" not in status(r7) or "\r\n\r\n" in r7 and r7.split("\r\n\r\n", 1)[1]: bad.append(f"hosts: GET {t} with Host {h}: {status(r7) or 'no answer'}, wanted an empty 421")
+    if "421" not in status(http("POST", "/", body=b"x", read=0.8, at=view7, host="evil.example")): bad.append("hosts: a POST from another Host isn't 421")
+    subprocess.run([tr, "-p", port, "new", "viewer-badhosts", "--manifest", f"{T}/viewer-badhosts.toml"], capture_output=True, text=True)
+    time.sleep(1.0)
+    try:
+        socket.create_connection(("127.0.0.1", int(view8)), timeout=1).close()
+        bad.append("a viewer with a bad hosts line started")
+    except OSError: pass
     # a malformed scopes arg stops the start: nothing listens
     for b in ("bad1", "bad2", "bad3"):
         subprocess.run([tr, "-p", port, "new", f"viewer-{b}", "--manifest", f"{T}/viewer-{b}.toml"], capture_output=True, text=True)

@@ -18,6 +18,10 @@ at `/personal/f/<field>/...`. Experiment ticket 0266; milestone 1 is the sup fie
   snapshot, then follows the stream, and lists the events newest first. Event text is only ever
   set as text, never markup, and every page response carries a CSP that loads nothing but its own
   script, style and streams.
+- Hosts (experiment 0365): a file `<dir>hosts`, one Host value a line (`127.0.0.1:7873`,
+  `localhost:7873`), makes the viewer answer only those and refuse any other Host, or none, with
+  421: the defence against DNS rebinding for a viewer on loopback with no login in front of it.
+  Without the file it answers any Host, as before (a host's viewers, behind the front).
 - Scopes (experiment 0348): a viewer serves every scope its node shares (`*`), or only those
   under its prefixes, matched on whole segments (`pub` passes `pub` and `pub/a`, never
   `publicity`); a scope with an empty, `.` or `..` segment never passes. This is a second layer:

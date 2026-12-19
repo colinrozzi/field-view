@@ -33,6 +33,14 @@
 ; them too), or one whose text holds a CR (a line end in SSE, so it could forge a field of
 ; the stream). At most MAX-STREAMS pages stream at once; one more is refused with 503.
 ;
+; Hosts (experiment 0365): with a file <dir>hosts listing the Host values it answers to, one a line
+; ("127.0.0.1:7873", "localhost:7873"; # comments and blank lines ignored), a request with any
+; other Host, or none, is refused with 421 before anything else is read. That is the defence
+; against DNS rebinding: a page from evil.example that points its own name at 127.0.0.1 can
+; reach a loopback viewer, but its requests say Host: evil.example. Read once, at start; a line
+; that isn't a host[:port] stops the start. With no file (or an empty one), any Host, as before:
+; on a host the front's route and login stand before the viewer, and its manifest is the host's.
+;
 ; State, per connection, in <dir>viewer/<cid> (dir: viewer-start's, "" in a session): "head" while the request is coming in, then
 ; "at <cursor>" once streaming, or "snap <k>" while sending a snapshot. viewer/state/ holds
 ; the config (node, base) and the viewer's own files; viewer-snap/ the snapshot's chunks.
@@ -148,9 +156,34 @@
   (define streaming-count (lambda (cs n)
     (if (null? cs) n (streaming-count (cdr cs) (if (or (= (has-prefix (state (car cs)) "at ") 1) (= (has-prefix (state (car cs)) "pull ") 1)) (+ n 1) n)))))
 
+  ; ── hosts (see the top) ───────────────────────────────────────────────
+  ; the Host values from <dir>hosts, or () for any
+  (define HOSTS (vector (list)))
+  (define host-char? (lambda (c)
+    (or (and (< 47 c) (< c 59)) (or (and (< 96 c) (< c 123)) (or (and (< 64 c) (< c 91)) (or (= c 45) (or (= c 46) (or (= c 91) (= c 93)))))))))
+  (define host-ok? (lambda (h i)
+    (if (= i (string-len h)) 1 (if (host-char? (s32 (string-ref h i))) (host-ok? h (+ i 1)) 0))))
+  (define strip-cr (lambda (l)
+    (if (and (< 0 (string-len l)) (= (s32 (string-ref l (- (string-len l) 1))) 13)) (substring l 0 (- (string-len l) 1)) l)))
+  ; the file's lines -> its hosts, or an error naming the first bad line
+  (define parse-hosts (lambda (ls acc)
+    (if (null? ls) acc
+      (let (l (trim-left (strip-cr (car ls))))
+        (if (or (= (string-len l) 0) (string=? (substring l 0 1) "#")) (parse-hosts (cdr ls) acc)
+          (if (= (host-ok? l 0) 0) (error (string-append "hosts: not a host[:port]: " l))
+            (parse-hosts (cdr ls) (cons l acc))))))))
+  (define read-hosts (lambda ()
+    (match (f-read-text "hosts")
+      ((ok t) (parse-hosts (to-cons (split-from t b-nl 0 (list))) (list)))
+      ((err e) (list)))))
+  (define member? (lambda (x xs) (if (null? xs) 0 (if (string=? x (car xs)) 1 (member? x (cdr xs))))))
+  (define host-allowed? (lambda (head)
+    (if (null? (vector-ref HOSTS 0)) 1 (member? (header-any head "Host" "host") (vector-ref HOSTS 0)))))
+
   (define begin-stream (lambda (cid head)
     (let (line (substring head 0 (let (e (find-str head "\r\n" 0)) (if (< e 0) (string-len head) e))))
       (let (w (split-from line b-space 0 (list)))
+        (if (= (host-allowed? head) 0) (refuse cid "421 Misdirected Request")
         (if (or (< (length w) 2) (not-str= (list-get w 0) "GET")) (refuse cid "405 Method Not Allowed")
         (if (= (is-page (list-get w 1) "") 1) (send-page cid "text/html" PAGE-HTML)
         (if (= (is-page (list-get w 1) "/") 1) (send-page cid "text/html" PAGE-HTML)
@@ -169,7 +202,7 @@
                 "X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n: hello\n\n" HELLO))
               (f-write (path cid) (string-append "at " from))
               (set-interval "catchup" GAP)
-              "streaming")))))))))))))))
+              "streaming"))))))))))))))))
 
   ; ── streaming ─────────────────────────────────────────────────────────
   ; one pull record "<id> <scope> <kind> <len>\n<file>" -> SSE text, or "" for one the viewer
@@ -628,6 +661,7 @@
       (vector-set! DIR 0 dir)
       (vector-set! DIR 1 (if (string=? scopes "*") 1 0))
       (vector-set! DIR 2 ps)
+      (vector-set! HOSTS 0 (read-hosts))
       (f-mkdir "viewer")
       (f-mkdir "viewer/state")
       (f-write CONF-NODE node)
